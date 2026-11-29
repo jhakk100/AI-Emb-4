@@ -88,8 +88,18 @@ GND가 공통인 일반 4핀 RGB LED에는 R·G·B마다 전류 제한 저항을
 입력임이 확인된 경우** 표대로 연결하세요. 사양을 확인하기 전에는 부저 연결을
 보류하세요. Pi의 GPIO 신호 핀에는 5V를 인가하면 안 됩니다.
 
-배선 후 인증 프로그램을 종료한 상태에서 `6. rasberry pi` 폴더에서 실행하세요.
-GPIO 패키지가 없다면 `sudo apt install python3-gpiozero python3-lgpio`로 설치하세요.
+배선 후 인증 프로그램을 종료하고, 라즈베리파이 데스크톱 터미널에서
+`6. rasberry pi` 폴더로 이동해 아래 명령을 실행하세요.
+GPIO나 GUI 패키지가 없다면 `sudo apt install python3-gpiozero python3-lgpio python3-tk`로 설치하세요.
+
+```bash
+bash gpio_test.sh
+```
+
+창의 **R · 빨강**, **G · 초록**, **B · 파랑** 버튼은 해당 색을 1초 켭니다.
+**부저 울리기** 버튼은 부저를 0.25초 울립니다. 테스트 중에 창을 닫아도 출력을 끕니다.
+
+화면 연결 없이 터미널에서 점검하는 명령도 사용할 수 있습니다.
 
 ```bash
 python3 gpio_test.py led      # 빨강 → 초록 → 파랑, 각각 1초
