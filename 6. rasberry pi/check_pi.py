@@ -27,7 +27,7 @@ def check_platform():
 
 def check_dependencies():
     errors = []
-    for name in ('numpy', 'cv2', 'mediapipe', 'PIL', 'picamera2', 'libcamera', 'gpiozero', 'tkinter'):
+    for name in ('numpy', 'cv2', 'mediapipe', 'PIL', 'picamera2', 'libcamera', 'gpiozero', 'lgpio', 'tkinter'):
         try:
             module = importlib.import_module(name)
             if name == 'numpy' and module.__version__ != '2.5.4':
@@ -59,13 +59,18 @@ def check_models():
 
 
 def check_camera(index):
+    from capture_control import CAMERA_FPS, CAMERA_SIZE, ENROLLMENT_PROFILE, EnrollmentResolutionGate
     from face_core import open_camera
-    capture = open_camera(index, size=(640, 480), fps=20)
+    capture = open_camera(index, size=CAMERA_SIZE, fps=CAMERA_FPS)
     try:
-        ok, frame = capture.read()
-        if not ok or frame is None or not frame.size:
-            raise RuntimeError('카메라에서 영상을 받지 못했습니다.')
-        print(f'정상: 카메라 {index} / {frame.shape[1]}×{frame.shape[0]} / 촬영 후 해제')
+        resolution = EnrollmentResolutionGate()
+        while True:
+            ok, frame = capture.read()
+            if not ok or frame is None or not frame.size:
+                raise RuntimeError('카메라에서 영상을 받지 못했습니다.')
+            if resolution.accept(frame, ENROLLMENT_PROFILE):
+                print(f'정상: 카메라 {index} / {frame.shape[1]}×{frame.shape[0]} / 목표 {CAMERA_FPS} FPS')
+                break
     finally:
         capture.release()
 

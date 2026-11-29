@@ -1,12 +1,13 @@
 """카메라 없이 RGB LED 또는 부저의 GPIO 출력만 점검합니다."""
 
 import argparse
-from contextlib import contextmanager
-from functools import partial
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sys
 from time import sleep
+
+from gpio_outputs import load_gpio, make_buzzer, make_led
 
 
 SETTINGS_PATH = Path(__file__).with_name('set5.json')
@@ -15,22 +16,6 @@ LED_COLORS = (
     ('초록', 'pin_led_green', (0, 1, 0)),
     ('파랑', 'pin_led_blue', (0, 0, 1)),
 )
-
-
-def read_pin(settings, key):
-    pin = settings[key]
-    if type(pin) is not int or not 0 <= pin <= 27:
-        raise ValueError(f'{key}는 BCM GPIO 번호 0~27 정수여야 합니다.')
-    return pin
-
-
-def load_gpio():
-    try:
-        import gpiozero
-    except ImportError as exc:
-        raise RuntimeError('GPIO 패키지를 불러올 수 없습니다. '
-                           'sudo apt install python3-gpiozero python3-lgpio') from exc
-    return gpiozero
 
 
 def load_settings():
@@ -42,14 +27,7 @@ def load_settings():
 
 @contextmanager
 def led_output(settings, gpio):
-    pins = [read_pin(settings, key) for _, key, _ in LED_COLORS]
-    if len(set(pins)) != len(pins):
-        raise ValueError('RGB LED 핀 번호가 서로 겹칩니다.')
-    active_high = settings['led_active_high']
-    if type(active_high) is not bool:
-        raise ValueError('led_active_high는 true 또는 false여야 합니다.')
-
-    with gpio.RGBLED(*pins, active_high=active_high, pwm=False) as led:
+    with make_led(settings, gpio) as led:
         try:
             yield led
         finally:
@@ -58,20 +36,11 @@ def led_output(settings, gpio):
 
 @contextmanager
 def buzzer_output(settings, gpio):
-    pin = read_pin(settings, 'pin_buzzer')
-    buzzer_type = settings['buzzer_type']
-    if buzzer_type not in ('active', 'passive'):
-        raise ValueError('buzzer_type은 active 또는 passive여야 합니다.')
-
-    passive = buzzer_type == 'passive'
-    device = gpio.TonalBuzzer(pin, mid_tone=2000.0) if passive else gpio.Buzzer(pin)
-    with device as buzzer:
-        play = partial(buzzer.play, buzzer.mid_tone) if passive else buzzer.on
-        stop = buzzer.stop if passive else buzzer.off
+    with closing(make_buzzer(settings, gpio)) as buzzer:
         try:
-            yield play, stop
+            yield buzzer.on, buzzer.off
         finally:
-            stop()
+            buzzer.off()
 
 
 def test_led(settings, gpio):

@@ -1,7 +1,7 @@
 # Raspberry Pi 5 8GB / Windows: set5.json 설정 사용. 출입 시도마다 결과(OPENED 등) 한 줄 출력.
-# 필수 모듈: 없음. OpenCV(cv2)는 결과 사진 저장용, gpiozero RGBLED·Buzzer·Button은 선택 사항.
+# GPIO 모드에서는 gpiozero로 LED·부저·버튼을 제어한다. OpenCV(cv2)는 결과 사진 저장용.
 # from_stage4((이름 또는 None, 점수 또는 None), frame) -> AuthResult, handle(AuthResult) -> Action.
-# 성공: 초록 지속. 실패: 빨강 + 부저. 3회 실패: 빨강 깜빡임 + 버튼 대기. (대기 흰색·준비 노랑은 1단계)
+# 성공: 초록 + 짧은 부저 2회. 실패: 빨강 + 부저. 3회 실패: 빨강 깜빡임 + 버튼 대기.
 
 from dataclasses import dataclass
 from contextlib import ExitStack
@@ -18,6 +18,9 @@ import subprocess
 import sys
 import threading
 import time
+
+from gpio_outputs import load_gpio, make_buzzer, make_led, read_buzzer_duty_cycle
+
 try:
     import cv2
 except ModuleNotFoundError as exc:
@@ -113,6 +116,7 @@ def load_set5(path=PRESET_PATH):
         if data['buzzer_type'] not in ('active', 'passive'):
             raise ValueError('buzzer_type은 "active" 또는 "passive"여야 합니다.')
         result['buzzer_type'] = data['buzzer_type']
+        result['buzzer_pwm_duty_cycle'] = read_buzzer_duty_cycle(data)
         if not isinstance(data['log_path'], str) or not data['log_path']:
             raise ValueError('log_path는 비어 있지 않은 문자열이어야 합니다.')
         result['log_path'] = Path(__file__).resolve().parent / data['log_path']  # 상대 경로는 이 폴더 기준
@@ -140,28 +144,21 @@ MESSAGES = {
 
 
 def make_devices(settings=None, enabled=True):
-    # gpiozero가 없거나(Windows 등) enabled=False(--no-gpio)면 (None, None, None).
-    # 핀·극성·부저 종류는 set5.json 기준. 돌려준 led는 1단계 prepare_camera(led=led)에도 그대로 넘김.
+    # --no-gpio로 실행한 경우만 실제 장치를 열지 않는다.
     settings = settings or SET5
     if not enabled:
         return None, None, None
     try:
-        from gpiozero import RGBLED, Buzzer, TonalBuzzer, Button
-    except ModuleNotFoundError:
-        return None, None, None
-    created = []
-    try:
-        led = RGBLED(settings['pin_led_red'], settings['pin_led_green'], settings['pin_led_blue'],
-                     active_high=settings['led_active_high'])
-        created.append(led)
-        buzzer = (TonalBuzzer(settings['pin_buzzer']) if settings['buzzer_type'] == 'passive'
-                  else Buzzer(settings['pin_buzzer']))
-        created.append(buzzer)
-        button = Button(settings['pin_button'], pull_up=settings['button_pull_up'], bounce_time=0.05)
+        gpio = load_gpio()
+        with ExitStack() as cleanup:
+            led = make_led(settings, gpio)
+            cleanup.callback(led.close)
+            buzzer = make_buzzer(settings, gpio)
+            cleanup.callback(buzzer.close)
+            button = gpio.Button(settings['pin_button'], pull_up=settings['button_pull_up'], bounce_time=0.05)
+            cleanup.pop_all()
     except Exception as exc:
-        for device in reversed(created):  # 일부만 만들어졌으면 먼저 정리
-            device.close()
-        raise RuntimeError(f'GPIO 장치를 열 수 없습니다. 핀 번호와 배선을 확인하세요. ({exc})') from exc
+        raise RuntimeError(f'GPIO 장치를 열 수 없습니다. 배선과 GPIO 테스트 창 종료 여부를 확인하세요. ({exc})') from exc
     return led, buzzer, button
 
 
@@ -310,11 +307,15 @@ class ResultHandler:
     def _success(self, result):
         self.reset_session()
         self._color((0, 1, 0))
-        self.voice.say('success')
-        snap = self._snapshot('success', result) if self.settings['snapshot_on_success'] else ''
-        self._log('AUTH_SUCCESS', result, retry=0, snapshot=snap, note=result.message or 'door open')
-        self.cancel_event.wait(self.settings['unlock_seconds'])
-        self._off()
+        closes_at = time.monotonic() + self.settings['unlock_seconds']
+        try:
+            self._opening_chime()
+            self.voice.say('success')
+            snap = self._snapshot('success', result) if self.settings['snapshot_on_success'] else ''
+            self._log('AUTH_SUCCESS', result, retry=0, snapshot=snap, note=result.message or 'door open')
+            self.cancel_event.wait(max(0, closes_at - time.monotonic()))
+        finally:
+            self._off()
         return Action.OPENED
 
     def _fail(self, result):
@@ -362,9 +363,13 @@ class ResultHandler:
         self.reset_session()
         if pressed:
             self._color((0, 1, 0))
-            self._log('MANUAL_OPEN', note='button override')
-            self.cancel_event.wait(self.settings['unlock_seconds'])
-            self._off()
+            closes_at = time.monotonic() + self.settings['unlock_seconds']
+            try:
+                self._opening_chime()
+                self._log('MANUAL_OPEN', note='button override')
+                self.cancel_event.wait(max(0, closes_at - time.monotonic()))
+            finally:
+                self._off()
             return Action.MANUAL_OPEN
         self.voice.say('locked')
         self._log('MANUAL_TIMEOUT', note='no button' if self.button is None else 'stay locked')
@@ -382,14 +387,19 @@ class ResultHandler:
         if self.buzzer is None:
             self.cancel_event.wait(seconds)
             return
-        if self.settings['buzzer_type'] == 'passive':
-            self.buzzer.play(880.0)  # 수동 부저는 주파수를 줘야 소리남
-            self.cancel_event.wait(seconds)
-            self.buzzer.stop()
-        else:
+        if self.cancel_event.is_set():
+            return
+        try:
             self.buzzer.on()
             self.cancel_event.wait(seconds)
+        finally:
             self.buzzer.off()
+
+    def _opening_chime(self):
+        if self.buzzer is not None and not self.cancel_event.is_set():
+            self._beep(0.08)
+            if not self.cancel_event.wait(0.09):
+                self._beep(0.08)
 
     def _log(self, event, result=None, retry='', snapshot='', note=''):
         user_id = score = auth_ms = ''
@@ -454,7 +464,7 @@ if __name__ == '__main__':
     handler = None
     try:
         if '--demo' not in sys.argv:
-            raise RuntimeError('단독 실행은 --demo만 지원합니다. (python 5-result/5-result.py --demo --no-gpio)')
+            raise RuntimeError('단독 실행은 --demo만 지원합니다. (python3 5-result.py --demo --no-gpio)')
         handler = ResultHandler(*make_devices(enabled='--no-gpio' not in sys.argv), keyboard_button=True)
         for action in run_demo(handler):
             print(action.value, flush=True)

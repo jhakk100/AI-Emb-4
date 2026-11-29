@@ -6,6 +6,7 @@ LED·버튼은 실제 GPIO 장치가 있으면 같이 쓰고, 없으면(노트�
 """
 
 import importlib.util
+from contextlib import ExitStack
 from pathlib import Path
 import sys
 import threading
@@ -112,9 +113,14 @@ class Stage5Cycle:
         settings = dict(stage5.SET5)
         if enable_voice is not None:
             settings['enable_voice'] = enable_voice
-        led, buzzer, button = stage5.make_devices(settings, enabled=use_gpio)
-        self.led, self.button = VirtualLED(led), PanelButton(button)
-        self.handler = stage5.ResultHandler(self.led, buzzer, self.button, settings=settings)
+        with ExitStack() as cleanup:
+            led, buzzer, button = stage5.make_devices(settings, enabled=use_gpio)
+            for device in (led, buzzer, button):
+                if device is not None:
+                    cleanup.callback(device.close)
+            self.led, self.button = VirtualLED(led), PanelButton(button)
+            self.handler = stage5.ResultHandler(self.led, buzzer, self.button, settings=settings)
+            cleanup.pop_all()
         self.settings = settings
         self.mode = mode
         self.last_action = None
@@ -122,10 +128,12 @@ class Stage5Cycle:
         self._worker = None
         self._outcome = {}
         self.manual_started = None
+        self._suspended = False
+        self._status_led = None
         self.reset()
 
     def reset(self):
-        if self.processing:
+        if self.processing or self._suspended:
             return False
         self.phase = 'waiting'
         self.completed = False
@@ -137,7 +145,7 @@ class Stage5Cycle:
 
     def start(self, now, name, score, frame=None, auth_ms=None, message=""):
         """4단계 결과 (이름, 점수)로 5단계 시작. 이미 처리 중이면 False."""
-        if self.phase != 'waiting' or self.completed or (self._worker and self._worker.is_alive()):
+        if self._suspended or self.phase != 'waiting' or self.completed or (self._worker and self._worker.is_alive()):
             return False
         auth = stage5.from_stage4((name, score), frame=frame, auth_ms=auth_ms)
         auth.message = message
@@ -152,9 +160,25 @@ class Stage5Cycle:
                 self._outcome['error'] = exc
 
         self.phase = 'processing'
+        self._status_led = None
         self._worker = threading.Thread(target=work, daemon=True)
         self._worker.start()
         return True
+
+    def show_status_led(self, rgb, blink=False):
+        """결과 처리 중에는 작업 스레드만 실제 LED를 제어한다."""
+        if self.phase != 'waiting' or self.led.real is None or self._status_led == (rgb, blink):
+            return
+        self._status_led = (rgb, blink)
+        try:
+            if blink:
+                self.led.blink(on_time=0.5, off_time=0.5, on_color=rgb)
+            elif any(rgb):
+                self.led.color = rgb
+            else:
+                self.led.off()
+        except Exception as exc:
+            raise RuntimeError(f'상태 LED를 켤 수 없습니다. ({exc})') from exc
 
     def led_state(self):
         """처리 중 화면 표시용: (LED 색 이름, 깜빡임 여부, 문구)"""
@@ -172,7 +196,7 @@ class Stage5Cycle:
 
     def advance(self, now):
         """처리가 끝났으면 'retry' / 'reset' / 'finished' 중 하나, 아직이면 None."""
-        if self.phase != 'processing' or (self._worker and self._worker.is_alive()):
+        if self._suspended or self.phase != 'processing' or (self._worker and self._worker.is_alive()):
             return None
         self.phase = 'waiting'
         if 'error' in self._outcome:
@@ -185,7 +209,18 @@ class Stage5Cycle:
         return 'finished' if self.completed else 'reset'
 
     def press_manual(self):
+        if self._suspended:
+            return False
         return self.button.press()
+
+    def suspend(self):
+        if self.phase != 'waiting' or self.processing:
+            return False
+        self._suspended = True
+        return True
+
+    def resume(self):
+        self._suspended = False
 
     def close(self):
         self.cancel()

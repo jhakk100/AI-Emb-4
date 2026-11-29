@@ -1,4 +1,4 @@
-"""화면 RGB LED와 1~5단계 상태 표시 (임시통합 status_panel.py에 5단계 칸 추가)."""
+"""화면 RGB LED, 1~5단계 상태와 별도 FHD 얼굴등록단계 표시."""
 
 import time
 import tkinter as tk
@@ -6,6 +6,8 @@ from tkinter import ttk
 
 COLORS = {"off": "#64748b", "white": "#ffffff", "yellow": "#facc15",
           "blue": "#38bdf8", "green": "#4ade80", "red": "#fb7185", "purple": "#c084fc"}
+GPIO_COLORS = {"off": (0, 0, 0), "white": (1, 1, 1), "yellow": (1, 1, 0),
+               "blue": (0, 0, 1), "green": (0, 1, 0), "red": (1, 0, 0), "purple": (1, 0, 1)}
 
 
 class StatusPanel(ttk.Frame):
@@ -17,7 +19,7 @@ class StatusPanel(ttk.Frame):
         self.led = tk.Canvas(top, width=36, height=36, bg="#f4f6fa", highlightthickness=0)
         self.led.pack(side="left")
         self.bulb = self.led.create_oval(6, 6, 30, 30, fill=COLORS["off"], outline="#334155", width=2)
-        self.led_text = tk.StringVar(value="임시 LED · 카메라 꺼짐")
+        self.led_text = tk.StringVar(value="상태 LED · 카메라 꺼짐")
         ttk.Label(top, textvariable=self.led_text, font=("맑은 고딕", 11, "bold")).pack(side="left", padx=6)
         self.phase = tk.StringVar(value="현재 단계: 카메라 시작 대기")
         ttk.Label(self, textvariable=self.phase).pack(anchor="w", pady=(0, 4))
@@ -25,6 +27,7 @@ class StatusPanel(ttk.Frame):
         row.pack(fill="x")
         self.details, self.stage_labels = [], []
         self.stage5_color = "off"
+        self.enrollment_active = False
         for index, title in enumerate(("1 · 대기 조건", "2 · 검출 / Crop", "3 · 임베딩", "4 · DB / 인증", "5 · 결과 처리")):
             card = ttk.Frame(row, padding=(7, 4))
             card.grid(row=0, column=index, sticky="nsew", padx=(0, 4))
@@ -35,13 +38,22 @@ class StatusPanel(ttk.Frame):
             label.pack(anchor="w")
             self.details.append(detail)
             self.stage_labels.append(label)
+    def set_enrollment(self, active):
+        if active and not self.enrollment_active:
+            for stage in range(1, 6):
+                self.set_stage(stage, '등록 중 · 실행 안 함')
+        self.enrollment_active = active
+        if active:
+            self.phase.set('현재 단계: 얼굴등록 · FHD 고정')
 
     def set_led(self, color, text, blink=False):
         self.color, self.blink = color, blink
-        self.led_text.set(f"임시 LED · {text}")
+        self.led_text.set(f"상태 LED · {text}")
         self.tick()
 
     def set_stage(self, stage, detail, color="off"):
+        if self.enrollment_active:
+            return
         self.details[stage - 1].set(detail)
         text_colors = {"off": "#64748b", "white": "#64748b", "yellow": "#a16207",
                        "blue": "#0369a1", "green": "#15803d", "red": "#be123c", "purple": "#7e22ce"}
@@ -50,6 +62,9 @@ class StatusPanel(ttk.Frame):
             self.stage5_color = color
 
     def idle(self, text="카메라 시작 대기"):
+        if self.enrollment_active:
+            return
+        self.set_enrollment(False)
         self.phase.set(f"현재 단계: {text}")
         self.set_led("off", text)
         for stage in range(1, 6):

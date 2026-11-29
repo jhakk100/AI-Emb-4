@@ -5,8 +5,6 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from standby import CHECK_FPS, DETECT_SIZE
-
 
 @dataclass(frozen=True)
 class CaptureProfile:
@@ -15,8 +13,36 @@ class CaptureProfile:
     fps: int
 
 
-STANDBY_PROFILE = CaptureProfile("standby", DETECT_SIZE, CHECK_FPS)
+CAMERA_SIZE = (1920, 1080)
+CAMERA_FPS = 30
+STANDBY_PROFILE = CaptureProfile("standby", CAMERA_SIZE, CAMERA_FPS)
 ACTIVE_PROFILE = CaptureProfile("active", (640, 480), 20)
+CALIBRATED_ACTIVE_PROFILE = CaptureProfile("active", CAMERA_SIZE, CAMERA_FPS)
+ENROLLMENT_PROFILE = CaptureProfile("enrollment", CAMERA_SIZE, CAMERA_FPS)
+
+
+class EnrollmentResolutionGate:
+    """Reject low-resolution frames when the camera is expected to supply FHD."""
+    def __init__(self, max_misses=10):
+        self.max_misses = max_misses
+        self.misses = 0
+
+    def reset(self):
+        self.misses = 0
+
+    def accept(self, frame, profile):
+        if profile.size != ENROLLMENT_PROFILE.size:
+            self.reset()
+            return True
+        height, width = frame.shape[:2]
+        if width >= 1920 and height >= 1080:
+            self.reset()
+            return True
+        self.misses += 1
+        if self.misses >= self.max_misses:
+            raise RuntimeError(f'FHD 얼굴 처리 영상이 필요합니다. 카메라 실제 입력은 {width}×{height}입니다. '
+                               '1920×1080 이상을 지원하는 카메라와 설정을 확인하세요.')
+        return False
 
 
 def configure_capture(capture, size, fps):

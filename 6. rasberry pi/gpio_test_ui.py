@@ -10,7 +10,8 @@ try:
 except ImportError as exc:
     raise SystemExit('Tkinter가 필요합니다. sudo apt install python3-tk') from exc
 
-from gpio_test import LED_COLORS, buzzer_output, led_output, load_gpio, load_settings
+from gpio_outputs import load_gpio
+from gpio_test import LED_COLORS, buzzer_output, led_output, load_settings
 
 
 class GpioTestWindow:
