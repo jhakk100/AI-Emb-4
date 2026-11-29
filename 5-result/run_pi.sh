@@ -3,8 +3,6 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$SCRIPT_DIR"
-VENV_DIR="${FACE_ACCESS_VENV:-$SCRIPT_DIR/.venv-pi}"
-PYTHON="$VENV_DIR/bin/python"
 
 usage() {
     echo '사용법: bash run_pi.sh [gui|run|enroll|users|delete|check|test] [옵션]'
@@ -20,8 +18,14 @@ case "$MODE" in
     auto|gui|run|enroll|users|delete|check|test) ;;
     *) usage >&2; exit 2 ;;
 esac
+VENV_DIR="${FACE_ACCESS_VENV:-}"
+if [[ -z "$VENV_DIR" ]]; then
+    VENV_NAME="$("${PYTHON_BIN:-python3}" check_pi.py --venv-name)"
+    VENV_DIR="$SCRIPT_DIR/$VENV_NAME"
+fi
+PYTHON="$VENV_DIR/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
-    echo 'Pi용 설치를 먼저 실행하세요: bash setup_pi.sh' >&2
+    echo '이 폴더에서 먼저 bash setup_pi.sh를 실행하세요.' >&2
     exit 2
 fi
 "$PYTHON" check_pi.py --platform-only

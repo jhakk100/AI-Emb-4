@@ -21,17 +21,29 @@ import check_pi
 
 class PiSetupTests(unittest.TestCase):
     def test_supported_python_versions_and_64_bit_os(self):
-        for version in ((3, 11, 2), (3, 12, 4)):
+        for version in ((3, 11, 2), (3, 12, 4), (3, 13, 5), (3, 13, 14)):
             check_pi.validate_platform('Linux', 'aarch64', version)
 
     def test_unsupported_platforms_fail_with_actionable_reason(self):
         cases = [('Windows', 'AMD64', (3, 11), '64비트'),
                  ('Linux', 'armv7l', (3, 11), '64비트'),
-                 ('Linux', 'aarch64', (3, 13), '3.11/3.12'),
-                 ('Linux', 'aarch64', (3, 10), '3.11/3.12')]
+                 ('Linux', 'aarch64', (3, 13, 4), '3.13.5'),
+                 ('Linux', 'aarch64', (3, 14, 0), '3.13.5'),
+                 ('Linux', 'aarch64', (3, 10), '3.13.5')]
         for system, machine, version, reason in cases:
             with self.subTest(version=version), self.assertRaisesRegex(RuntimeError, reason):
                 check_pi.validate_platform(system, machine, version)
+
+    def test_default_venv_is_selected_by_python_series(self):
+        for version, expected in (((3, 11, 2), '.venv-pi'), ((3, 13, 5), '.venv-pi313')):
+            with self.subTest(version=version), patch('check_pi.sys.version_info', version), \
+                    patch('check_pi.platform.system', return_value='Linux'), \
+                    patch('check_pi.platform.machine', return_value='aarch64'), \
+                    patch('check_pi.platform.libc_ver', return_value=('glibc', '2.41')), \
+                    patch('check_pi.check_dependencies') as deps, redirect_stdout(StringIO()) as output:
+                self.assertEqual(check_pi.main(['--venv-name']), 0)
+            self.assertEqual(output.getvalue().strip(), expected)
+            deps.assert_not_called()
 
     def test_platform_only_does_not_import_runtime_or_touch_camera(self):
         with patch('check_pi.check_platform'), \
@@ -56,18 +68,23 @@ class PiSetupTests(unittest.TestCase):
         camera.release.assert_called_once()
 
     def test_missing_dependency_is_reported_and_remaining_imports_checked(self):
-        names = []
-        def importing(name):
-            names.append(name)
-            if name == 'picamera2':
-                raise ImportError('libcamera unavailable')
-            version = {'numpy': '1.26.4', 'mediapipe': '0.10.18'}.get(name, 'test')
-            return SimpleNamespace(__version__=version, FaceDetectorYN=object, FaceRecognizerSF=object)
-        with patch('check_pi.importlib.import_module', side_effect=importing), redirect_stdout(StringIO()):
-            errors = check_pi.check_dependencies()
-        self.assertEqual(len(errors), 1)
-        self.assertIn('picamera2', errors[0])
-        self.assertIn('tkinter', names)
+        combinations = (((3, 11, 2), '1.26.4', '0.10.18'), ((3, 13, 5), '2.5.4', '1.2.3'))
+        for version, numpy, mediapipe in combinations:
+            names = []
+
+            def importing(name):
+                names.append(name)
+                if name == 'picamera2':
+                    raise ImportError('libcamera unavailable')
+                installed = {'numpy': numpy, 'mediapipe': mediapipe}.get(name, 'test')
+                return SimpleNamespace(__version__=installed, FaceDetectorYN=object, FaceRecognizerSF=object)
+
+            with self.subTest(version=version), patch('check_pi.sys.version_info', version), \
+                    patch('check_pi.importlib.import_module', side_effect=importing), redirect_stdout(StringIO()):
+                errors = check_pi.check_dependencies()
+                self.assertEqual(len(errors), 1)
+                self.assertIn('picamera2', errors[0])
+                self.assertIn('tkinter', names)
 
 
 class PiLauncherTests(unittest.TestCase):

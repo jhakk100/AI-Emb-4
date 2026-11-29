@@ -22,7 +22,7 @@ import numpy as np
 import app
 from auth_diagnostics import ATTEMPT_LIMIT, AuthDiagnostics
 from capture_control import (ACTIVE_PROFILE, CALIBRATED_ACTIVE_PROFILE, ENROLLMENT_PROFILE, STANDBY_PROFILE,
-                             configure_capture, EnrollmentResolutionGate)
+                             CaptureProfile, configure_capture, EnrollmentResolutionGate)
 from database import initialize_database
 from pi_camera import PiCamera
 from pipeline import FrameResult
@@ -111,6 +111,11 @@ class CameraRuntimeTests(unittest.TestCase):
         self.assertIn(('manual_capture', (7, True, '수동 촬영 접수')), events)
         capture.release.assert_called_once()
     def test_real_camera_flow_retries_registration_and_saves_all_twelve_without_authentication(self):
+        for profile in (STANDBY_PROFILE, CaptureProfile('standby', (640, 480), 10)):
+            with self.subTest(profile=profile):
+                self._assert_registration_flow(profile)
+
+    def _assert_registration_flow(self, camera_profile):
         from camera_session import CameraSession
         from liveness import Pose
         from test_secure_pipeline import detection, landmarks
@@ -118,11 +123,13 @@ class CameraRuntimeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             store = initialize_database(Path(directory) / 'test.sqlite3')
-            worker = app.CameraWorker(0, Queue(maxsize=1), Queue(), Queue(maxsize=1), purpose='preview')
+            worker = app.CameraWorker(0, Queue(maxsize=1), Queue(), Queue(maxsize=1), purpose='preview',
+                                      camera_profile=camera_profile)
             worker.commands.put(('purpose', ('enroll', 1, 'new')))
             worker.requested_session = 1
             clock, sessions, profiles, packets = [0.], [], [], []
-            row = detection()*np.array([3., 2.25]*7+[1.], np.float32)
+            width, height = camera_profile.size
+            row = detection()*np.array([width/640, height/480]*7+[1.], np.float32)
             box = tuple(row[:4])
             vector = np.zeros(128, np.float32)
             vector[0] = 1
@@ -145,7 +152,7 @@ class CameraRuntimeTests(unittest.TestCase):
                     return [Face(box, np.roll(vector, 1), 100)]
                 return [Face(box, vector, 100)]
 
-            native = np.zeros((1080, 1920, 3), np.uint8)
+            native = np.zeros((height, width, 3), np.uint8)
             reads = [0]
             def read():
                 reads[0] += 1
@@ -153,7 +160,7 @@ class CameraRuntimeTests(unittest.TestCase):
                 profiles.append(sessions[0].profile)
                 if reads[0] > 200:
                     raise RuntimeError('registration did not finish')
-                return True, np.zeros((480, 640, 3), np.uint8) if reads[0] == 1 else native
+                return True, np.zeros((240, 320, 3), np.uint8) if reads[0] == 1 else native
 
             def wait(delay):
                 if worker.pause_event.is_set():
@@ -189,9 +196,12 @@ class CameraRuntimeTests(unittest.TestCase):
             self.assertTrue(packets[0].enrollment_error)
             self.assertEqual(packets[1].enrollment_completed, 'new')
             self.assertEqual(packets[1].enrollment_count, 12)
-            self.assertTrue(all(profile == ENROLLMENT_PROFILE for profile in profiles))
+            expected = CaptureProfile('enrollment', camera_profile.size, camera_profile.fps)
+            self.assertTrue(all(profile == expected for profile in profiles))
             self.assertTrue(all(not packet.authentication_attempted for packet in packets))
-            self.assertEqual(len(store.directional_samples('new')), 12)
+            samples = store.directional_samples('new')
+            self.assertEqual(len(samples), 12)
+            self.assertEqual({sample['size'] for sample in samples}, {camera_profile.size})
             self.assertEqual(store.count_observations(), 0)
             capture.release.assert_called_once()
             mesh.close.assert_called_once()
@@ -398,6 +408,22 @@ class GuiSessionTests(unittest.TestCase):
         self.ui.worker.stop_event = threading.Event()
         self.ui.worker.commands = Queue()
         self.ui.worker.pause_event = threading.Event()
+
+    def test_camera_options_apply_on_start_and_unlock_after_stop(self):
+        self.ui.worker = None
+        self.ui.toggle_options()
+        self.ui.resolution_input.set('HD 1280×720')
+        self.ui.fps_input.set('15')
+        with patch('app.CameraWorker') as worker:
+            self.ui.start_camera()
+            self.assertEqual(worker.call_args.kwargs['camera_profile'], CaptureProfile('standby', (1280, 720), 15))
+        self.assertTrue(self.ui.resolution_input.instate(['disabled']))
+        self.assertTrue(self.ui.fps_input.instate(['disabled']))
+        self.assertIn('HD 1280×720 / 목표 15 FPS', self.ui.power_text.get())
+        self.ui.events.put(('stopped', ''))
+        self.ui._poll_once()
+        self.assertTrue(self.ui.resolution_input.instate(['readonly', '!disabled']))
+        self.assertTrue(self.ui.fps_input.instate(['readonly', '!disabled']))
 
     def test_tab_switch_invalidates_old_packets_and_resets_challenge(self):
         old = self.ui.session_id

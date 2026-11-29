@@ -6,7 +6,7 @@ from time import monotonic, perf_counter
 
 import cv2
 
-from capture_control import ACTIVE_PROFILE, STANDBY_PROFILE, CALIBRATED_ACTIVE_PROFILE
+from capture_control import ACTIVE_PROFILE, STANDBY_PROFILE, CALIBRATED_ACTIVE_PROFILE, resolution_label
 from database import initialize_database
 from face_grid import MeshPoseGuide
 from face_core import DEFAULT_THRESHOLD
@@ -94,8 +94,10 @@ class FacePipeline(PhotoCapture):
     def __init__(self, engine, watcher=None, store=None, source='camera:0',
                  save_interval=1., progress=None, threshold=DEFAULT_THRESHOLD,
                  start_in_standby=True, mesh=None, settings=None, purpose='authenticate',
-                 enrollment_name=None, pose_estimator=yunet_pose, session_valid=None, adaptive_front=True):
+                 enrollment_name=None, pose_estimator=yunet_pose, session_valid=None, adaptive_front=True,
+                 camera_profile=None):
         self.engine, self.mesh = engine, mesh
+        self.camera_profile = camera_profile
         self.watcher = watcher if watcher is not None else FaceWatcher()
         self.gate_settings = self.watcher.settings
         self.store = store if store is not None else initialize_database()
@@ -123,8 +125,10 @@ class FacePipeline(PhotoCapture):
             if self.manual_names is None:
                 self.store.refresh()
                 self.manual_names = self.store.manual_auth_names()
-            if self.manual_names or self.pose_guide is not None:
+            if self.camera_profile is None and (self.manual_names or self.pose_guide is not None):
                 return CALIBRATED_ACTIVE_PROFILE
+        if self.camera_profile is not None:
+            return replace(self.camera_profile, name=self.mode)
         return STANDBY_PROFILE if self.mode == 'standby' else ACTIVE_PROFILE
 
     def _reset_state(self):
@@ -449,8 +453,8 @@ class FacePipeline(PhotoCapture):
             return self._result(profile, [], '결과 처리 또는 새 세션 대기')
         if self.mode != 'standby' and self.purpose == 'authenticate':
             self.begin_auth_attempt()
-        if profile == CALIBRATED_ACTIVE_PROFILE and (frame.shape[1], frame.shape[0]) != profile.size:
-            raise RuntimeError('등록 영상과 같은 FHD 인증 영상이 필요합니다.')
+        if (self.camera_profile is not None or profile == CALIBRATED_ACTIVE_PROFILE) and (frame.shape[1], frame.shape[0]) != profile.size:
+            raise RuntimeError(f'선택한 {resolution_label(profile.size)} 인증 영상이 필요합니다.')
         if self.mode == 'standby':
             if now >= self.next_standby_check:
                 self.next_standby_check = now + 1 / CHECK_FPS

@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'stages'))
 import cv2
 import numpy as np
 
-from capture_control import STANDBY_PROFILE, ACTIVE_PROFILE, CALIBRATED_ACTIVE_PROFILE, EnrollmentResolutionGate
+from capture_control import (STANDBY_PROFILE, ACTIVE_PROFILE, CALIBRATED_ACTIVE_PROFILE, CaptureProfile,
+                             EnrollmentResolutionGate)
 from auth_diagnostics import AuthDiagnostics
 from database import initialize_database
 from enrollment import EnrollmentPipeline
@@ -149,14 +150,15 @@ class CalibratedGridFlowTests(unittest.TestCase):
         rx = cv2.Rodrigues(np.array([pitch, 0., 0.]))[0]
         rz = cv2.Rodrigues(np.array([0., 0., roll]))[0]
         rvec = cv2.Rodrigues(rz @ ry @ rx)[0]
-        camera = np.array([[1920., 0, 960.], [0, 1920., 540.], [0, 0, 1.]])
+        height, width = self.frame.shape[:2]
+        camera = np.array([[width, 0, width/2], [0, width, height/2], [0, 0, 1.]])
         points = cv2.projectPoints(FACE_POINTS, rvec, np.array([0., 0., 600.]), camera, np.zeros(4))[0].reshape(5, 2)
         return np.r_[self.box, points.reshape(-1), .99].astype(np.float32)
 
     def advance(self, pipeline):
         target = pipeline.challenge.target if pipeline.challenge and not pipeline.terminal else 'front'
         self.angles += (self.centers[target]-self.angles)*.25
-        self.now += .05
+        self.now += max(.05, 1 / pipeline.profile.fps)
         with patch('pipeline.monotonic', return_value=self.now), patch('enrollment.monotonic', return_value=self.now), \
                 patch('standby.time.monotonic', return_value=self.now):
             return pipeline.process(self.frame)
@@ -186,11 +188,14 @@ class CalibratedGridFlowTests(unittest.TestCase):
         self.assertTrue(self.store.has_grid_profile('owner'))
         self.assertTrue(self.store.has_fused_model('owner'))
         self.assertTrue(self.store.grid_basis_matches('owner', self.preset.basis))
+        self.frame = np.zeros((720, 1280, 3), np.uint8)
+        self.box = tuple(v * 2 / 3 for v in self.box)
+        self.engine.analyze.return_value = [Face(self.box, self.vector, 100)]
         self.angles = self.centers['front'].copy()
         mesh = Mock()
         mesh.observe.side_effect = lambda *args: self.mesh_pose(self.angles)
         auth = FacePipeline(self.engine, watcher=FaceWatcher(GateSettings(hold_seconds=0)), store=self.store,
-                            mesh=mesh, start_in_standby=False)
+                            mesh=mesh, start_in_standby=False, camera_profile=CaptureProfile('active', (1280, 720), 5))
         self.addCleanup(auth.close)
         trace = []
         diagnostic = AuthDiagnostics(self.store.path.parent / 'diagnostics')
@@ -208,6 +213,7 @@ class CalibratedGridFlowTests(unittest.TestCase):
                 if auth.terminal:
                     break
         self.assertEqual(result.authenticated_name, 'owner', result.status)
+        self.assertEqual((result.processing_size, result.target_fps), ((1280, 720), 5))
         self.assertTrue(result.grid_ready and result.fused_ready and result.liveness_passed)
         self.assertGreater(mesh.observe.call_count, 2)
         self.assertEqual(self.store.count_observations(), 2)

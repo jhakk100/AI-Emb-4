@@ -30,8 +30,8 @@ from models import ensure_models
 from authenticate import authenticate_face
 from database import delete_user, initialize_database
 from stage5_cycle import Stage5Cycle
-from capture_control import (CAMERA_FPS, CAMERA_SIZE, STANDBY_PROFILE, frame_delay, prepare_frame,
-                             EnrollmentResolutionGate)
+from capture_control import (CAMERA_FPS_CHOICES, CAMERA_RESOLUTIONS, STANDBY_PROFILE, CaptureProfile,
+                             EnrollmentResolutionGate, frame_delay, prepare_frame, resolution_label)
 from camera_session import CameraSession
 from enrollment import FACE_GUIDE_RADII
 from guided_capture import LABELS
@@ -52,7 +52,7 @@ POSE_HINT_TEXT = {
 
 class CameraWorker(threading.Thread):
     def __init__(self, index, frames, events, stages, save_interval=1.0, threshold=DEFAULT_THRESHOLD,
-                 purpose="authenticate", session_id=0, enrollment_name=None):
+                 purpose="authenticate", session_id=0, enrollment_name=None, camera_profile=STANDBY_PROFILE):
         super().__init__(daemon=True)
         self.index, self.frames, self.events = index, frames, events
         self.stop_event = threading.Event()
@@ -63,6 +63,7 @@ class CameraWorker(threading.Thread):
         self.purpose, self.session_id = purpose, session_id
         self.requested_session = session_id
         self.enrollment_name = enrollment_name
+        self.camera_profile = camera_profile
 
     def _stage(self, text):
         try:
@@ -76,6 +77,7 @@ class CameraWorker(threading.Thread):
 
     def run(self):
         capture = pipeline = None
+        profile = self.camera_profile
         diagnostics = None
         last_diagnostic_status = ''
 
@@ -101,10 +103,11 @@ class CameraWorker(threading.Thread):
                                     save_interval=self.save_interval, progress=self._stage,
                                     threshold=self.threshold, purpose=self.purpose,
                                     session_id=self.session_id, enrollment_name=self.enrollment_name,
+                                    camera_profile=profile,
                                     session_valid=lambda: self.requested_session == pipeline.session_id
                                         and not self.stop_event.is_set())
             self.events.put(("status", f"카메라 {self.index} 연결 중…"))
-            capture = open_camera(self.index, size=CAMERA_SIZE, fps=CAMERA_FPS)
+            capture = open_camera(self.index, size=profile.size, fps=profile.fps)
             failures = 0
             previous_frame_at = None
             previous_processing_at = None
@@ -145,7 +148,7 @@ class CameraWorker(threading.Thread):
                             last_diagnostic_status = ''
                             threshold = pipeline.begin_auth_attempt(diagnostic=True) if accepted else None
                             if accepted and diagnostics.begin(session_id=session_id, camera=self.index,
-                                                              camera_size=CAMERA_SIZE, target_fps=CAMERA_FPS,
+                                                              camera_size=profile.size, target_fps=profile.fps,
                                                               embedding_threshold=pipeline.threshold,
                                                               front_threshold=threshold if isinstance(threshold, (int, float)) else None,
                                                               settings=asdict(pipeline.active.settings),
@@ -158,7 +161,6 @@ class CameraWorker(threading.Thread):
                     self.stop_event.wait(.05)
                     continue
                 started = time.monotonic()
-                profile = pipeline.profile
                 read_started = time.monotonic() if diagnostics else None
                 ok, frame = capture.read()
                 read_ms = round((time.monotonic()-read_started)*1000, 2) if diagnostics else None
@@ -172,11 +174,11 @@ class CameraWorker(threading.Thread):
                     self.stop_event.wait(0.1)
                     continue
                 failures = 0
-                if not resolution_gate.accept(frame, STANDBY_PROFILE):
+                if not resolution_gate.accept(frame, profile):
                     if diagnostics:
                         diagnostics.write('camera_read', passed=False, read_ms=read_ms,
-                                          size=(frame.shape[1], frame.shape[0]), reason='FHD 미만')
-                    self._stage('FHD 카메라 입력 대기')
+                                          size=(frame.shape[1], frame.shape[0]), reason='선택한 해상도 미만')
+                    self._stage(f'{resolution_label(profile.size)} 카메라 입력 대기')
                     self.stop_event.wait(.05)
                     continue
                 # Driver buffers can return bursts after a blocking read. Limit
@@ -286,7 +288,9 @@ class FaceApp:
         self.mode = tk.StringVar(value="continuous")
         self.door_message = tk.StringVar(value="문이 닫혀 있습니다. 인증 대기 중입니다.")
         self.manual_text = tk.StringVar(value="수동 개방 버튼 (3회 실패 시 활성)")
-        self.standby_text = f"대기 · 카메라 FHD {CAMERA_SIZE[0]}×{CAMERA_SIZE[1]} / 목표 {CAMERA_FPS} FPS"
+        self.camera_profile = STANDBY_PROFILE
+        self.camera_resolution = tk.StringVar(value=resolution_label(self.camera_profile.size))
+        self.camera_fps = tk.IntVar(value=self.camera_profile.fps)
         self.power_text = tk.StringVar(value=self.standby_text)
         self.saved_text = tk.StringVar(value="누적 Crop 0개")
         self.photo = None
@@ -308,6 +312,14 @@ class FaceApp:
         root.bind('<KeyPress>', self._enrollment_key_press, add='+')
         root.bind('<KeyRelease>', self._enrollment_key_release, add='+')
         root.after(33, self._poll)
+
+    @property
+    def camera_format(self):
+        return f'{resolution_label(self.camera_profile.size)} / 목표 {self.camera_profile.fps} FPS'
+
+    @property
+    def standby_text(self):
+        return f'대기 · 카메라 {self.camera_format}'
 
     def _build(self):
         self.root.title("얼굴 출입")
@@ -370,6 +382,17 @@ class FaceApp:
         ttk.Label(row, text="카메라 번호").pack(side="left")
         self.camera_input = ttk.Spinbox(row, from_=0, to=9, width=5, textvariable=self.camera)
         self.camera_input.pack(side="right")
+        format_row = ttk.Frame(right)
+        format_row.pack(fill='x', pady=(0, 6))
+        ttk.Label(format_row, text='해상도').grid(row=0, column=0, sticky='w')
+        ttk.Label(format_row, text='FPS').grid(row=0, column=1, sticky='w', padx=(8, 0))
+        self.resolution_input = ttk.Combobox(format_row, state='readonly', width=17,
+                                             textvariable=self.camera_resolution, values=tuple(CAMERA_RESOLUTIONS))
+        self.resolution_input.grid(row=1, column=0, sticky='ew')
+        self.fps_input = ttk.Combobox(format_row, state='readonly', width=5,
+                                      textvariable=self.camera_fps, values=CAMERA_FPS_CHOICES)
+        self.fps_input.grid(row=1, column=1, padx=(8, 0))
+        format_row.columnconfigure(0, weight=1)
         self.manual_button = ttk.Button(right, textvariable=self.manual_text, command=self.press_manual, state="disabled")
         self.manual_button.pack(fill="x", pady=(0, 8))
 
@@ -560,6 +583,11 @@ class FaceApp:
         ttk.Label(fused_tab, text=f'468개 정점 / {len(grid_triangles())}개 삼각형 · 같은 통합 모델을 3각도로 표시').pack(pady=5)
         ttk.Label(window, text='RGB 영상에서 추정한 상대 형상입니다. 인증은 방향별 grid와 통합 모델을 모두 비교합니다.').pack(padx=12, pady=10)
 
+    def _lock_camera_options(self, locked):
+        self.camera_input.configure(state='disabled' if locked else 'normal')
+        for control in (self.resolution_input, self.fps_input):
+            control.configure(state='disabled' if locked else 'readonly')
+
     def start_camera(self):
         if self.worker is not None:
             return
@@ -573,6 +601,13 @@ class FaceApp:
         except ValueError:
             messagebox.showerror("카메라 번호", "0~9 사이의 번호를 입력하세요.")
             return
+        if self.enrollment is None:
+            size = CAMERA_RESOLUTIONS.get(self.camera_resolution.get())
+            fps = self.camera_fps.get()
+            if size is None or fps not in CAMERA_FPS_CHOICES:
+                messagebox.showerror('카메라 설정', '목록에서 해상도와 FPS를 선택하세요.')
+                return
+            self.camera_profile = CaptureProfile('standby', size, fps)
         self.frames, self.events = Queue(maxsize=1), Queue()
         self.stages = Queue(maxsize=1)
         self.last_frame_at = 0
@@ -588,7 +623,7 @@ class FaceApp:
         self.door_message.set("문이 닫혀 있습니다. 인증 대기 중입니다.")
         self.power_text.set(self.standby_text + " · 카메라 준비 중")
         self.start_button.configure(state="disabled")
-        self.camera_input.configure(state="disabled")
+        self._lock_camera_options(True)
         self.stop_button.configure(state="normal")
         self.status.set("모델 준비 중… 첫 실행에는 약 37 MB 다운로드가 필요합니다.")
         self.indicators.phase.set("현재 단계: 모델 준비 / 카메라 연결")
@@ -596,7 +631,8 @@ class FaceApp:
         self.worker = CameraWorker(index, self.frames, self.events, self.stages,
                                    self.applied_save_interval, self.threshold.get(),
                                    self._purpose(), self.session_id,
-                                   self.enrollment.name if self.enrollment else None)
+                                   self.enrollment.name if self.enrollment else None,
+                                   camera_profile=self.camera_profile)
         if self.enrollment is not None:
             self.enrollment.error = None
             self._show_enrollment_state()
@@ -667,6 +703,8 @@ class FaceApp:
             self.door.resume()
             self.indicators.idle('얼굴등록 종료 · 미리보기 준비')
             self._set_purpose(self._purpose(), cancel_enrollment=True)
+            if self.worker is None:
+                self._lock_camera_options(False)
         self.progress["value"] = 0
         self.cancel_button.configure(state="disabled", text='등록 취소')
         self.retry_button.configure(state='disabled')
@@ -696,12 +734,12 @@ class FaceApp:
         elif not self.worker.stop_event.is_set():
             self.worker.requested_session = self.session_id
             self.worker.commands.put(('retry_enrollment', self.session_id))
-        self.status.set('얼굴등록단계 · FHD 유지 · 정면부터 다시 촬영합니다.')
+        self.status.set('얼굴등록단계 · 정면부터 다시 촬영합니다.')
         self._show_enrollment_state()
 
     def _show_enrollment_state(self):
         self.indicators.set_enrollment(True)
-        self.power_text.set('얼굴등록단계 · FHD 1920×1080 고정 · 인증·출입 처리 중지')
+        self.power_text.set(f'얼굴등록단계 · {self.camera_format} · 인증·출입 처리 중지')
         self.door_message.set('얼굴등록 중 · 출입 처리는 실행하지 않습니다.')
 
     @staticmethod
@@ -728,7 +766,7 @@ class FaceApp:
                 or self.worker.stop_event.is_set()):
             return False
         if not ticket.direction:
-            self.manual_feedback.set('FHD 영상과 방향 안내가 나오면 P 키를 눌러주세요.')
+            self.manual_feedback.set('영상과 방향 안내가 나오면 P 키를 눌러주세요.')
             return False
         now = time.monotonic()
         if now-self.last_frame_at > .5:
@@ -846,7 +884,7 @@ class FaceApp:
             if telemetry.power_mode == "standby":
                 self.indicators.set_stage(3, "절전 · 임베딩 중지")
                 self.indicators.set_stage(1, "절전 · 조건 확인", "yellow")
-            mode_text = ("얼굴등록단계 · FHD 고정" if telemetry.power_mode == 'enrollment' else
+            mode_text = ("얼굴등록단계" if telemetry.power_mode == 'enrollment' else
                          "1단계 절전" if telemetry.power_mode == "standby" else "2~4단계 활성")
             width, height = telemetry.processing_size
             details = f"{mode_text}: {width}×{height} / 목표 {telemetry.target_fps} FPS · 실제 처리 {fps:.1f} FPS"
@@ -1018,7 +1056,7 @@ class FaceApp:
             self._draw_guidance(telemetry)
             self._draw_face_guide(preview, ox, oy, 'enrollment_face_guide')
         self.canvas.create_text(10, 468, anchor='sw',
-            text=f'얼굴등록 전용 · FHD 1920×1080 · {telemetry.enrollment_count}/{REGISTRATION_SAMPLES}장 · {fps:.0f} FPS',
+            text=f'얼굴등록 · {resolution_label(telemetry.processing_size)} · {telemetry.enrollment_count}/{REGISTRATION_SAMPLES}장 · {fps:.0f} FPS',
             fill='white', font=('맑은 고딕', 10))
         self._update_led()
 
@@ -1131,7 +1169,7 @@ class FaceApp:
             pass
         else:
             if self.worker and not self.worker.stop_event.is_set() and self.door.phase == "waiting" and not self.door.completed:
-                self.indicators.phase.set('현재 단계: 얼굴등록 · FHD 고정' if self.enrollment is not None
+                self.indicators.phase.set('현재 단계: 얼굴등록' if self.enrollment is not None
                                           else f"현재 단계: {phase}")
         if (self.tabs.index(self.tabs.select()) == 2
                 and time.monotonic() - self.last_history_refresh >= 1):
@@ -1185,7 +1223,7 @@ class FaceApp:
                     continue
                 self.cancel_enrollment()
                 self.start_button.configure(state="normal")
-                self.camera_input.configure(state="normal")
+                self._lock_camera_options(False)
                 self.stop_button.configure(state="disabled")
                 self.register_button.configure(state="disabled")
                 self.power_text.set(self.standby_text + " · 카메라 중지")

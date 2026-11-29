@@ -1,4 +1,4 @@
-"""화면 RGB LED, 1~5단계 상태와 별도 FHD 얼굴등록단계 표시."""
+"""화면 RGB LED, 1~5단계 상태와 별도 얼굴등록단계 표시."""
 
 import time
 import tkinter as tk
@@ -42,7 +42,7 @@ class StatusPanel(ttk.Frame):
                 self.set_stage(stage, '등록 중 · 실행 안 함')
         self.enrollment_active = active
         if active:
-            self.phase.set('현재 단계: 얼굴등록 · FHD 고정')
+            self.phase.set('현재 단계: 얼굴등록')
 
     def set_led(self, color, text, blink=False):
         self.color, self.blink = color, blink

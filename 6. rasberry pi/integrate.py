@@ -52,13 +52,16 @@ class Stages:
         self.adaptive_front = threshold is None
 
     def new_pipeline(self, source, purpose="authenticate", enrollment_name=None):
+        profile = self.capture_control.STANDBY_PROFILE
         if purpose == 'enroll':
             return self.enrollment_module.EnrollmentPipeline(self.engine, enrollment_name,
-                                                            store=self.store, threshold=self.threshold, source=source)
+                                                            store=self.store, threshold=self.threshold, source=source,
+                                                            camera_profile=profile)
         # The legacy interval argument remains compatible; a successful auth pair is stored atomically.
         return self.pipeline_module.FacePipeline(self.engine, store=self.store, source=source,
                                                  save_interval=1.0, threshold=self.threshold, purpose=purpose,
-                                                 enrollment_name=enrollment_name, adaptive_front=self.adaptive_front)
+                                                 enrollment_name=enrollment_name, adaptive_front=self.adaptive_front,
+                                                 camera_profile=profile)
 
 
 class Camera:

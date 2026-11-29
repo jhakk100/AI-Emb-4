@@ -1,11 +1,12 @@
-"""Exclusive FHD enrollment. This stage has no authentication or door transitions."""
+"""Exclusive enrollment at the selected camera format."""
 
+from dataclasses import replace
 import math
 from time import monotonic
 
 import cv2
 
-from capture_control import ACTIVE_PROFILE, ENROLLMENT_PROFILE
+from capture_control import ACTIVE_PROFILE, ENROLLMENT_PROFILE, resolution_label
 from database import initialize_database
 from face_core import DEFAULT_THRESHOLD, REGISTRATION_SAMPLES
 from guided_capture import ARROWS, LABELS, DIRECTIONS, MANUAL_POSE_BASIS, GuidedCapture, load_guided_settings
@@ -33,10 +34,11 @@ class EnrollmentPipeline(PhotoCapture):
 
     def __init__(self, engine, enrollment_name, watcher=None, store=None, mesh=None,
                  progress=None, threshold=DEFAULT_THRESHOLD, settings=None,
-                 pose_estimator=None, session_valid=None, session_id=0, source='camera:0'):
+                 pose_estimator=None, session_valid=None, session_id=0, source='camera:0', camera_profile=None):
         if not isinstance(enrollment_name, str) or not 1 <= len(enrollment_name.strip()) <= 40:
             raise ValueError('방향별 등록을 시작하려면 이름이 필요합니다.')
         self.engine, self.mesh = engine, mesh
+        self.profile = replace(camera_profile, name=self.mode) if camera_profile is not None else ENROLLMENT_PROFILE
         self.enrollment_name = enrollment_name.strip()
         self.store = store if store is not None else initialize_database()
         self.saved_count = self.store.count_observations()
@@ -152,7 +154,7 @@ class EnrollmentPipeline(PhotoCapture):
             self.manual_request = None
             return self._result([], self.error or '등록 결과 확인 대기')
         if (frame.shape[1], frame.shape[0]) != self.profile.size:
-            raise RuntimeError('얼굴등록단계는 1920×1080 FHD 영상에서만 진행합니다.')
+            raise RuntimeError(f'얼굴등록에 선택한 {resolution_label(self.profile.size)} 영상이 필요합니다.')
         if not self._take_manual_request(now):
             return self._result([], self._prompt)
         detections = []

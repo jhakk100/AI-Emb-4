@@ -71,8 +71,8 @@ class DefaultPoseGuide:
         self.shift = None
 
     def observe(self, row, size, now):
-        if list(size) != self.preset.context['size']:
-            raise ValueError('기본 보정값과 같은 FHD 영상이 필요합니다.')
+        # The preset stores angles, while PnP builds its pixel-space camera matrix
+        # from the current frame size. Keep filtering and detections in that space.
         result = self.filter.update([row], size, now)
         return None if result.row is None else yunet_pose(result.row, size)
 
