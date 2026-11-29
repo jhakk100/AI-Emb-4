@@ -63,6 +63,43 @@ PYTHON_BIN=python3.13 bash setup_pi.sh
 않습니다. 설치 시 선택한 Python에서 해당 모듈을 직접 불러와 확인합니다.
 Python 3.13 환경에 맞는 OS 패키지를 사용하세요.
 
+## RGB LED와 부저 배선 및 점검
+
+전원 케이블을 뽑고 배선하세요. 부품이 보이는 면에서 큰 USB 포트와 랜 포트가
+아래, GPIO 헤더가 오른쪽에 오게 두면 헤더 맨 위의 보드 안쪽 핀이 1번입니다.
+안쪽 줄은 홀수, 오른쪽 테두리 줄은 짝수입니다.
+[라즈베리파이 공식 핀 배열](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#pin-layout)
+
+| 장치 단자 | Pi 물리 핀 | 용도 |
+| --- | --- | --- |
+| RGB R | 11번 | GPIO17 |
+| RGB G | 13번 | GPIO27 |
+| RGB B | 18번 | GPIO24 |
+| RGB GND | 14번 | 접지 |
+| 부저 제어 신호 (`OUT`이 제어 입력으로 확인된 경우) | 15번 | GPIO22 |
+| 부저 VCC (3.3V 동작이 확인된 경우) | 17번 | 3.3V 전원 |
+| 부저 GND | 20번 | 접지 |
+
+GND가 공통인 일반 4핀 RGB LED에는 R·G·B마다 전류 제한 저항을 하나씩 넣으세요.
+색마다 저항이 내장된 3.3V GPIO 호환 RGB 모듈은 표대로 연결할 수 있습니다.
+
+`Digital Buzzer Module V2.0`이라는 표기만으로는 전원 사양과 `OUT`의 방향을
+확정할 수 없습니다. **3.3V 전원 및 제어 신호를 지원하고 `OUT`이 부저의 제어
+입력임이 확인된 경우** 표대로 연결하세요. 사양을 확인하기 전에는 부저 연결을
+보류하세요. Pi의 GPIO 신호 핀에는 5V를 인가하면 안 됩니다.
+
+배선 후 인증 프로그램을 종료한 상태에서 `6. rasberry pi` 폴더에서 실행하세요.
+GPIO 패키지가 없다면 `sudo apt install python3-gpiozero python3-lgpio`로 설치하세요.
+
+```bash
+python3 gpio_test.py led      # 빨강 → 초록 → 파랑, 각각 1초
+python3 gpio_test.py buzzer   # 0.25초씩 두 번 울림
+```
+
+점검 프로그램은 `set5.json`의 GPIO 번호, LED 극성, 부저 종류를 사용합니다.
+기본 부저 설정은 HIGH 신호에 반응하는 능동형(`active`)입니다. 수동형(`passive`)으로
+설정하면 2kHz 신호를 사용합니다. 동작이 끝나거나 Ctrl+C를 누르면 출력을 끕니다.
+
 ## 인증 흐름과 설정
 
 ```text
