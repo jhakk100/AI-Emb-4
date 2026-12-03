@@ -16,11 +16,13 @@ import numpy as np
 from capture_control import (STANDBY_PROFILE, ACTIVE_PROFILE, CALIBRATED_ACTIVE_PROFILE, CaptureProfile,
                              EnrollmentResolutionGate)
 from auth_diagnostics import AuthDiagnostics
+from anti_spoof import SpoofSettings
 from database import initialize_database
 from enrollment import EnrollmentPipeline
 from face_core import Face
 from guided_capture import FACE_POINTS, GuidedCapture, GuidedSettings, MANUAL_POSE_BASIS
 from liveness import Pose
+from minifasnet import MODELS
 from pipeline import FacePipeline, PoseHintDisplay
 from pose_defaults import DefaultPoseGuide, load_default_preset
 from standby import FaceWatcher, GateSettings
@@ -249,6 +251,34 @@ class CalibratedGridFlowTests(unittest.TestCase):
         self.assertFalse(result.authentication_attempted)
         self.assertEqual(auth.challenge.samples, [])
         self.assertEqual(self.store.count_observations(), 0)
+
+    def test_spoof_gate_keeps_baseline_and_never_saves_blocked_authentication_crops(self):
+        self.enroll()
+        model = Mock(prepare_ms={})
+        model.predict.return_value = {name: dict(probabilities=[.9, .04, .06], reason=None, processing_ms=1.)
+                                     for name, _, _ in MODELS}
+        for mode, expected in (('record', 'accepted'), ('block', 'rejected')):
+            with self.subTest(mode=mode):
+                self.angles = self.centers['front'].copy()
+                mesh = Mock()
+                mesh.observe.side_effect = lambda *args: self.mesh_pose(self.angles)
+                settings = SpoofSettings(minifasnet=mode, planarity='off', background='off', border='off')
+                auth = FacePipeline(self.engine, store=self.store, mesh=mesh, start_in_standby=False,
+                                    spoof_settings=settings, spoof_model=model)
+                self.addCleanup(auth.close)
+                with patch('pipeline.write_spoof_result') as log, \
+                        patch('pipeline.GuidedCapture', side_effect=lambda purpose, settings, now, **kwargs:
+                              GuidedCapture(purpose, settings, now, directions=('left', 'up'), **kwargs)):
+                    for _ in range(250):
+                        terminal = self.advance(auth)
+                        if auth.terminal:
+                            break
+                self.assertEqual(terminal.spoof_summary['baseline_outcome'], 'accepted', terminal.status)
+                self.assertEqual(terminal.spoof_summary['effective_outcome'], expected)
+                self.assertEqual(terminal.spoof_summary['hypothetical_blocking_checks'], ['minifasnet'])
+                self.assertEqual(terminal.authenticated_name, 'owner' if expected == 'accepted' else None)
+                log.assert_called_once_with(terminal.spoof_summary)
+                self.assertEqual(self.store.count_observations(), 2)
 
     def test_manual_grid_templates_rebuild_on_reopen_without_angles(self):
         self.enroll()

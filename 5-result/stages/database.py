@@ -332,7 +332,7 @@ class FaceDatabase(FaceStore):
             'WHERE person=? AND mesh_model=? GROUP BY direction', (name, MESH_MODEL)))
         return all(counts.get(direction) == 3 for direction in DIRECTIONS)
 
-    def record_directional_pair(self, name, samples, source, threshold, settings):
+    def record_directional_pair(self, name, samples, source, threshold, settings, *, save=True):
         if len(samples) != 2 or len({s.direction for s in samples}) != 2:
             return None
         session = uuid.uuid4().hex
@@ -362,6 +362,8 @@ class FaceDatabase(FaceStore):
                 fused_proofs.append(fused_proof)
                 proofs.append((min(proof[0], grid_proof[0], fused_proof[0]), max(proof[1], grid_proof[1], fused_proof[1]),
                                max(proof[2], grid_proof[2], fused_proof[2])))
+            if not save:
+                return proofs
             for sample, (score, error, depth), grid_proof, fused_proof in zip(samples, proofs, grid_proofs, fused_proofs):
                 connection.execute("""INSERT INTO observations
                     (captured_at,source,box,detection_score,crop_jpeg,embedding,gate_passed,

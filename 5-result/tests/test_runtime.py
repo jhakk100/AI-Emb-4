@@ -475,14 +475,48 @@ class GuiSessionTests(unittest.TestCase):
             self.assertIn('oval' if direction == 'front' else 'line', types)
 
     def test_authentication_guide_stays_centered_and_diagnostic_result_skips_door(self):
+        from anti_spoof import SpoofAttempt, SpoofSettings
         self.ui.tabs.select(0)
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        report = SpoofAttempt(SpoofSettings(), None, 5).evaluate()
+        report.update(auth_attempt_id=4, baseline_outcome='accepted', effective_outcome='rejected')
         for telemetry in (result(power_mode='standby'), result(direction='up'),
-                          result(authentication_attempted=True, diagnostic_only=True)):
+                          result(authentication_attempted=True, diagnostic_only=True, spoof_summary=report)):
             self.ui._handle_frame(frame, [], 1., 30., 'test', False, 0, telemetry)
             x1, y1, x2, y2 = self.ui.canvas.coords('authentication_face_guide')
             self.assertEqual(((x1+x2)/2, (y1+y2)/2), (320, 240))
         self.door.start.assert_not_called()
+        self.ui.show_spoof_options()
+        self.assertIn('기존 통과 / 적용 거절', self.ui.spoof_dialog.result.get())
+        self.assertIn('판정 불가', self.ui.spoof_dialog.result.get())
+
+    def test_spoof_options_apply_modes_and_team_label_to_next_attempt(self):
+        self.ui.show_spoof_options()
+        dialog = self.ui.spoof_dialog
+        self.assertTrue(all(selection.get() == 'record' for selection in dialog.selections.values()))
+        dialog.selections['minifasnet'].set('off')
+        dialog.selections['planarity'].set('block')
+        dialog.ensemble.set('1개')
+        dialog.label.set('재생 영상')
+        weak, suspect = dialog.score_inputs['planarity']
+        weak.set('0.95')
+        dialog._apply()
+        self.assertTrue(self.ui.worker.commands.empty())
+        self.assertEqual(dialog.tabs.select(), str(dialog.numbers_tab))
+        self.assertIn('위조 의심 기준 이하', dialog.status.get())
+        dialog._reset_numbers()
+        self.assertEqual((weak.get(), suspect.get()), ('0.82', '0.92'))
+        weak.set('0.77')
+        suspect.set('0.89')
+        dialog.min_frames.set('6')
+        dialog.min_pairs.set('3')
+        dialog._apply()
+        command, settings = self.ui.worker.commands.get_nowait()
+        self.assertEqual(command, 'spoof_settings')
+        self.assertEqual((settings.minifasnet, settings.planarity, settings.background), ('off', 'block', 'record'))
+        self.assertEqual((settings.ensemble, settings.label), (False, 'replay'))
+        self.assertEqual(settings.thresholds.planarity, (.77, .89))
+        self.assertEqual((settings.motion_min_frames, settings.motion_min_pairs), (6, 3))
 
     def test_review_window_labels_an_attempt_by_the_selected_actual_person(self):
         from test_secure_pipeline import profile, sample

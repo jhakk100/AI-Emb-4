@@ -13,6 +13,8 @@ class CameraSession:
         options = dict(self.options)
         if purpose == 'enroll':
             options.pop('save_interval', None)
+            options.pop('spoof_settings', None)
+            options.pop('spoof_model', None)
             return EnrollmentPipeline(self.engine, name, session_id=session_id, **options)
         pipeline = FacePipeline(self.engine, purpose=purpose, **options)
         pipeline.session_id = session_id
@@ -63,7 +65,12 @@ class CameraSession:
 
     def finish_auth_attempt(self, outcome, reason):
         if self.active.purpose == 'authenticate':
-            self.active.finish_auth_attempt(outcome, reason)
+            return self.active.finish_auth_attempt(outcome, reason)
+
+    def set_spoof_settings(self, settings):
+        self.options['spoof_settings'] = settings
+        if self.active.purpose != 'enroll':
+            self.active.spoof_settings = settings
 
     def request_manual_capture(self, session_id, direction, count, requested_at):
         return (self.active.purpose == 'enroll'

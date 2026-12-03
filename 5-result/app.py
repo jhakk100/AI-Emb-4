@@ -40,6 +40,9 @@ from face_grid import draw_mesh_preview, render_grids, render_fused_model, grid_
 from pose_defaults import load_default_preset
 from auth_diagnostics import ATTEMPT_LIMIT, AuthDiagnostics
 from auth_review import AuthenticationReview, policy_text
+from anti_spoof import SpoofSettings
+from minifasnet import MiniFASNet
+from spoof_options import SpoofOptions
 
 POSE_HINT_TEXT = {
     'raise_chin': '턱을 살짝 들어주세요',
@@ -52,7 +55,8 @@ POSE_HINT_TEXT = {
 
 class CameraWorker(threading.Thread):
     def __init__(self, index, frames, events, stages, save_interval=1.0, threshold=DEFAULT_THRESHOLD,
-                 purpose="authenticate", session_id=0, enrollment_name=None, camera_profile=STANDBY_PROFILE):
+                 purpose="authenticate", session_id=0, enrollment_name=None, camera_profile=STANDBY_PROFILE,
+                 spoof_settings=None):
         super().__init__(daemon=True)
         self.index, self.frames, self.events = index, frames, events
         self.stop_event = threading.Event()
@@ -64,6 +68,7 @@ class CameraWorker(threading.Thread):
         self.requested_session = session_id
         self.enrollment_name = enrollment_name
         self.camera_profile = camera_profile
+        self.spoof_settings = spoof_settings
 
     def _stage(self, text):
         try:
@@ -87,7 +92,9 @@ class CameraWorker(threading.Thread):
                 recorder, diagnostics = diagnostics, None
                 try:
                     if outcome in ('incomplete', 'error'):
-                        pipeline.finish_auth_attempt('interrupted' if outcome == 'incomplete' else 'error', reason)
+                        report = pipeline.finish_auth_attempt('interrupted' if outcome == 'incomplete' else 'error', reason)
+                        if isinstance(report, dict):
+                            self.events.put(('spoof_summary', report))
                 finally:
                     recorder.finish(outcome, reason)
                     pipeline.active.auth_trace = None
@@ -99,11 +106,19 @@ class CameraWorker(threading.Thread):
             if self.stop_event.is_set():
                 return
             engine = FaceEngine(*paths)
+            spoof_model = None
+            if self.spoof_settings is not None:
+                spoof_model = MiniFASNet()
+                if self.spoof_settings.minifasnet != 'off':
+                    spoof_model.prepare(self.spoof_settings.ensemble, self._stage, download=True)
+                if self.stop_event.is_set():
+                    return
             pipeline = CameraSession(engine, source=f"camera:{self.index}",
                                     save_interval=self.save_interval, progress=self._stage,
                                     threshold=self.threshold, purpose=self.purpose,
                                     session_id=self.session_id, enrollment_name=self.enrollment_name,
                                     camera_profile=profile,
+                                    spoof_settings=self.spoof_settings, spoof_model=spoof_model,
                                     session_valid=lambda: self.requested_session == pipeline.session_id
                                         and not self.stop_event.is_set())
             self.events.put(("status", f"카메라 {self.index} 연결 중…"))
@@ -120,6 +135,9 @@ class CameraWorker(threading.Thread):
                         break
                     if setting == "save_interval":
                         pipeline.save_interval = value
+                    elif setting == 'spoof_settings':
+                        self.spoof_settings = value
+                        pipeline.set_spoof_settings(value)
                     elif setting == "threshold":
                         finish_diagnostic('incomplete', '유사도 기준 변경')
                         pipeline.threshold = value
@@ -151,6 +169,7 @@ class CameraWorker(threading.Thread):
                                                               camera_size=profile.size, target_fps=profile.fps,
                                                               embedding_threshold=pipeline.threshold,
                                                               front_threshold=threshold if isinstance(threshold, (int, float)) else None,
+                                                              spoof_settings=asdict(self.spoof_settings) if self.spoof_settings else None,
                                                               settings=asdict(pipeline.active.settings),
                                                               standby_settings=asdict(pipeline.active.gate_settings)):
                                 pipeline.active.auth_trace = diagnostics.write
@@ -268,6 +287,9 @@ class FaceApp:
         self.diagnostic_count = 0
         self.diagnostic_caption = tk.StringVar(value='인증 10회 진단 시작')
         self.diagnostic_status = tk.StringVar(value='')
+        self.spoof_settings = SpoofSettings()
+        self.spoof_dialog = None
+        self.last_spoof_summary = None
         self.session_id = 0
         self.closing = False
         self.last_frame_at = 0
@@ -395,6 +417,8 @@ class FaceApp:
         format_row.columnconfigure(0, weight=1)
         self.manual_button = ttk.Button(right, textvariable=self.manual_text, command=self.press_manual, state="disabled")
         self.manual_button.pack(fill="x", pady=(0, 8))
+        self.spoof_button = ttk.Button(right, text='위조 방지 테스트', command=self.show_spoof_options)
+        self.spoof_button.pack(fill='x', pady=(0, 6))
 
         tabs = ttk.Notebook(right)
         tabs.pack(fill="both", expand=True)
@@ -471,6 +495,29 @@ class FaceApp:
         else:
             self.options_panel.grid()
             self.options_button.configure(text="옵션 닫기")
+
+    def show_spoof_options(self):
+        if self.spoof_dialog is not None and self.spoof_dialog.window.winfo_exists():
+            self.spoof_dialog.window.lift()
+            return
+        self.spoof_dialog = SpoofOptions(self.root, self.spoof_settings, self.last_spoof_summary,
+                                         self.apply_spoof_settings)
+
+    def apply_spoof_settings(self, settings):
+        if self.enrollment is not None or self.diagnostic_active:
+            return '등록 또는 현재 진단을 마친 뒤 적용하세요.'
+        previous = self.spoof_settings
+        self.spoof_settings = settings
+        if self.worker and not self.worker.stop_event.is_set():
+            self.worker.commands.put(('spoof_settings', settings))
+            if settings.minifasnet != 'off' and (previous.minifasnet == 'off' or settings.ensemble and not previous.ensemble):
+                return '새 모델이 필요하면 카메라를 다시 시작하세요.'
+        return '다음 시도부터 적용됩니다.'
+
+    def _show_spoof_summary(self, report):
+        self.last_spoof_summary = report
+        if self.spoof_dialog is not None and self.spoof_dialog.window.winfo_exists():
+            self.spoof_dialog.show_report(report)
 
     def apply_save_interval(self):
         try:
@@ -632,7 +679,7 @@ class FaceApp:
                                    self.applied_save_interval, self.threshold.get(),
                                    self._purpose(), self.session_id,
                                    self.enrollment.name if self.enrollment else None,
-                                   camera_profile=self.camera_profile)
+                                   camera_profile=self.camera_profile, spoof_settings=self.spoof_settings)
         if self.enrollment is not None:
             self.enrollment.error = None
             self._show_enrollment_state()
@@ -688,6 +735,7 @@ class FaceApp:
         for button in self.mode_buttons:
             button.configure(state='disabled' if locked else 'normal')
         self.threshold_slider.configure(state='disabled' if locked else 'normal')
+        self.spoof_button.configure(state='disabled' if locked else 'normal')
         self.grid_button.configure(state='disabled' if locked else 'normal')
         self.manual_capture_button.configure(state='disabled')
         if locked:
@@ -948,6 +996,8 @@ class FaceApp:
                 self.indicators.set_stage(4, "인증 실패", "red")
         # 4단계 인증이 실제로 수행된 프레임(조건 통과 + 얼굴 1개)이면 결과를 5단계로 넘김(성공·실패 모두)
         attempted = telemetry is not None and telemetry.authentication_attempted
+        if telemetry is not None and telemetry.spoof_summary is not None:
+            self._show_spoof_summary(telemetry.spoof_summary)
         on_auth_tab = self.tabs.select() == str(self.auth_tab)
         if attempted and telemetry.diagnostic_only:
             self.door_message.set('진단 인증 성공' if telemetry.authenticated_name else '진단 인증 실패')
@@ -1186,6 +1236,8 @@ class FaceApp:
                 session_id, accepted, message = value
                 if self.enrollment is not None and session_id == self.session_id:
                     self.manual_feedback.set(message)
+            elif kind == 'spoof_summary':
+                self._show_spoof_summary(value)
             elif kind == 'diagnostic_finished':
                 diagnostic, outcome = value
                 if diagnostic is self.auth_diagnostics:

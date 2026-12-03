@@ -7,6 +7,7 @@ from time import monotonic, perf_counter
 import cv2
 
 from capture_control import ACTIVE_PROFILE, STANDBY_PROFILE, CALIBRATED_ACTIVE_PROFILE, resolution_label
+from anti_spoof import SpoofAttempt, write_spoof_result
 from database import initialize_database
 from face_grid import MeshPoseGuide
 from face_core import DEFAULT_THRESHOLD
@@ -60,6 +61,7 @@ class FrameResult:
     pose_hint: str | None = None
     auth_attempt_id: int | None = None
     front_threshold: float | None = None
+    spoof_summary: dict | None = None
 
 
 class PoseHintDisplay:
@@ -95,9 +97,11 @@ class FacePipeline(PhotoCapture):
                  save_interval=1., progress=None, threshold=DEFAULT_THRESHOLD,
                  start_in_standby=True, mesh=None, settings=None, purpose='authenticate',
                  enrollment_name=None, pose_estimator=yunet_pose, session_valid=None, adaptive_front=True,
-                 camera_profile=None):
+                 camera_profile=None, spoof_settings=None, spoof_model=None):
         self.engine, self.mesh = engine, mesh
         self.camera_profile = camera_profile
+        self.spoof_settings, self.spoof_model = spoof_settings, spoof_model
+        self.spoof_attempt = None
         self.watcher = watcher if watcher is not None else FaceWatcher()
         self.gate_settings = self.watcher.settings
         self.store = store if store is not None else initialize_database()
@@ -177,11 +181,29 @@ class FacePipeline(PhotoCapture):
         if self.purpose == 'authenticate' and self.auth_attempt is None:
             self.auth_attempt = self.store.calibration.begin(self.source, self.threshold, diagnostic,
                                                              self.adaptive_front)
+            if self.spoof_settings is not None and (self.spoof_settings.enabled or diagnostic):
+                profile = self.camera_profile or STANDBY_PROFILE
+                self.spoof_attempt = SpoofAttempt(self.spoof_settings, self.spoof_model, profile.fps)
 
-    def finish_auth_attempt(self, outcome, reason, matched_name=None):
+    def finish_auth_attempt(self, outcome, reason, matched_name=None, *, baseline_outcome=None, baseline_ms=None):
         if self.auth_attempt is not None:
-            self.store.calibration.finish(self.auth_attempt, outcome, reason, matched_name)
+            attempt = self.auth_attempt
+            self.store.calibration.finish(attempt, outcome, reason, matched_name)
             self.auth_attempt = None
+            monitor, self.spoof_attempt = self.spoof_attempt, None
+            if monitor is not None:
+                report = monitor.evaluate() | dict(auth_attempt_id=attempt.id, diagnostic=attempt.diagnostic,
+                    camera=self.source, camera_size=(self.camera_profile or STANDBY_PROFILE).size,
+                    baseline_outcome=baseline_outcome or outcome, effective_outcome=outcome, reason=reason,
+                    baseline_final_comparison_ms=baseline_ms)
+                self._trace('anti_spoof', **report)
+                if not attempt.diagnostic:
+                    try:
+                        write_spoof_result(report)
+                    except (OSError, TypeError, ValueError) as exc:
+                        report['log_error'] = str(exc)
+                        self.progress('위조 방지 로그 저장 오류')
+                return report
 
     def close(self):
         try:
@@ -189,9 +211,11 @@ class FacePipeline(PhotoCapture):
         finally:
             super().close()
 
-    def _record_front_scores(self, embedding):
+    def _record_front_scores(self, embedding, frame=None, detection=None):
         if self.auth_attempt is not None:
             self.store.calibration.record_scores(self.auth_attempt, embedding)
+        if self.spoof_attempt is not None and frame is not None:
+            self.spoof_attempt.capture_front(frame, detection[:4])
 
     @threshold.setter
     def threshold(self, value):
@@ -237,7 +261,7 @@ class FacePipeline(PhotoCapture):
         result = self._result(profile, detections, message)
         result.ready = result.authentication_attempted = True
         result.match_score = score
-        self.finish_auth_attempt('rejected', message)
+        result.spoof_summary = self.finish_auth_attempt('rejected', message)
         return result
 
     def _trace(self, event, **fields):
@@ -318,7 +342,7 @@ class FacePipeline(PhotoCapture):
         row = detections[0]
         snapshot = frame.copy()
         face = self._analyze(snapshot, detections)
-        self._record_front_scores(face.embedding)
+        self._record_front_scores(face.embedding, frame, row)
         estimate = self._photo_mesh(snapshot, row, now)
         mesh = normalized_mesh(estimate.landmarks, (frame.shape[1], frame.shape[0]))
         candidates = []
@@ -365,6 +389,9 @@ class FacePipeline(PhotoCapture):
         self.reference_embedding = face.embedding.copy()
         self.last_mesh_frame = now
         self.challenge = GuidedCapture('authenticate', self.settings, monotonic(), matcher=self.mesh_pose_guide.matches)
+        if self.spoof_attempt is not None:
+            self.spoof_attempt.capture_front(frame, row[:4], confirmed=True)
+            self.spoof_attempt.set_neutral(frame, row[:4], now)
         if self.auth_trace:
             self._begin_challenge_trace()
         result = self._result(profile, detections, self.challenge.prompt)
@@ -389,14 +416,14 @@ class FacePipeline(PhotoCapture):
         if due:
             face, sample = self._snapshot(frame, row, pose, now, mesh_estimate=estimate)
             sample.pose_basis = self.mesh_pose_guide.basis
-            return self._confirm_photo(profile, detections, face, sample, monotonic())
+            return self._confirm_photo(profile, detections, face, sample, monotonic(), frame)
         result = self._result(profile, detections, self.challenge.prompt)
         result.yaw, result.pitch = pose.yaw, pose.pitch
         result.mesh_landmarks = estimate.landmarks
         result.pose_hint = self.hint_display.visible
         return result
 
-    def _confirm_photo(self, profile, detections, face, sample, now):
+    def _confirm_photo(self, profile, detections, face, sample, now, frame=None):
         started = perf_counter()
         score = float(self.reference_embedding @ face.embedding)
         trace = None
@@ -416,6 +443,8 @@ class FacePipeline(PhotoCapture):
             return self._failure(profile, detections, '통합 3D 얼굴 모델의 형상/상대 깊이 불일치')
         finished = max(now, monotonic())
         self.challenge.accept(sample, finished)
+        if self.spoof_attempt is not None and frame is not None:
+            self.spoof_attempt.capture_direction(sample.direction, frame, detections[0][:4], sample.captured_at)
         self._trace('photo_accepted', direction=sample.direction, count=len(self.challenge.samples),
                     comparison_ms=round((perf_counter()-started)*1000, 2))
         self.challenge.last_seen = finished
@@ -430,12 +459,28 @@ class FacePipeline(PhotoCapture):
             self.terminal = True
             self.finish_auth_attempt('interrupted', '인증이 취소되었습니다')
             return self._result(profile, detections, '인증이 취소되었습니다')
+        report = self.spoof_attempt.evaluate() if self.spoof_attempt is not None else None
+        blockers = report['blocking_checks'] if report is not None else []
+        if not self.session_valid():
+            self.terminal = True
+            self.finish_auth_attempt('interrupted', '인증이 취소되었습니다')
+            return self._result(profile, detections, '인증이 취소되었습니다')
         started = perf_counter()
+        save = {} if not blockers else {'save': False}
         proofs = self.store.record_directional_pair(self.identity, self.challenge.samples,
-                                                    self.source, self.threshold, self.settings)
-        self._trace('db_confirmation', passed=proofs is not None, ms=round((perf_counter()-started)*1000, 2))
+                                                    self.source, self.threshold, self.settings, **save)
+        baseline_ms = round((perf_counter()-started)*1000, 2)
+        self._trace('db_confirmation', passed=proofs is not None, ms=baseline_ms)
         if proofs is None:
             return self._failure(profile, detections, '최종 DB 비교 실패 · 등록 정보 변경 또는 형상 불일치')
+        if blockers:
+            self.terminal = True
+            result.ready = result.authentication_attempted = True
+            result.status = '위조 방지 검사 · 인증 거절'
+            result.match_score = min(proof[0] for proof in proofs)
+            result.spoof_summary = self.finish_auth_attempt('rejected', result.status, baseline_outcome='accepted',
+                                                             baseline_ms=baseline_ms)
+            return result
         result.ready = result.authentication_attempted = result.liveness_passed = True
         result.authenticated_name = self.identity
         result.grid_ready = result.fused_ready = True
@@ -444,7 +489,8 @@ class FacePipeline(PhotoCapture):
         result.saved_count, result.saved_this_frame = self.saved_count, 2
         result.status = '두 방향의 Face Mesh·임베딩·통합 3D 모델 비교 통과'
         self.terminal = True
-        self.finish_auth_attempt('accepted', result.status, self.identity)
+        result.spoof_summary = self.finish_auth_attempt('accepted', result.status, self.identity,
+                                                         baseline_ms=baseline_ms)
         return result
 
     def process(self, frame):
@@ -501,6 +547,8 @@ class FacePipeline(PhotoCapture):
             if (self.challenge is None and self.purpose == 'authenticate'
                     and now-self.active_started >= self.settings.auth_timeout):
                 return self._failure(profile, detections, self.front_check_status or '본인 확인 사진 품질 검사 시간 초과')
+            if self.spoof_attempt is not None and self.challenge is not None:
+                self.spoof_attempt.observe(frame, detections[0][:4], now, self.challenge.index, self.challenge.target)
             if self.mesh_pose_guide is not None:
                 return self._continue_mesh_auth(profile, frame, detections, now)
             if self.purpose == 'authenticate' and self.challenge is None:
@@ -533,7 +581,7 @@ class FacePipeline(PhotoCapture):
                     return result
                 if self.purpose == 'authenticate':
                     face = self._analyze(frame.copy(), detections)
-                    self._record_front_scores(face.embedding)
+                    self._record_front_scores(face.embedding, frame, detections[0])
                     if not self.store.people:
                         result = self._result(profile, detections, '등록된 사용자가 없습니다 · 사용자 등록 탭을 열어주세요')
                         result.faces, result.ready = [face], True
@@ -558,6 +606,8 @@ class FacePipeline(PhotoCapture):
                     now = monotonic()
                 self.challenge = (GuidedCapture(self.purpose, self.settings, now, matcher=self.pose_guide.matches)
                                   if use_preset else GuidedCapture(self.purpose, self.settings, now))
+                if self.spoof_attempt is not None:
+                    self.spoof_attempt.set_neutral(frame, detections[0][:4], now)
                 if self.auth_trace:
                     self._begin_challenge_trace()
             if not use_preset:
@@ -572,7 +622,7 @@ class FacePipeline(PhotoCapture):
                 result.yaw, result.pitch = pose.yaw, pose.pitch
                 return result
             face, sample = self._snapshot(frame, detections[0], pose, now)
-            return self._confirm_photo(profile, detections, face, sample, now)
+            return self._confirm_photo(profile, detections, face, sample, now, frame)
         except (cv2.error, ValueError, IndexError) as exc:
             self.hint_display.update(None, now)
             self._trace('photo_error', reason=str(exc), direction=self.challenge.target if self.challenge else 'front',
