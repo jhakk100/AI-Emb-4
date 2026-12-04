@@ -9,3 +9,5 @@ __pycache__/
 stages/models/*.onnx
 stages/models/*.part
 stages/models/*.task
+# 비밀번호 2차 인증 해시 파일(장치마다 따로 생성)
+password.json
