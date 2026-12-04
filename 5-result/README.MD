@@ -175,28 +175,27 @@ Face Mesh를 계산합니다. 사진 두 장이 각각 방향별 사진·grid와
 - **인증 10회 진단**에서는 창을 띄우지 않고 결과를 `비밀번호 구간`으로만 기록합니다.
 - **인증 시도 확인** 화면에는 이 시도가 `비밀번호`로 표시됩니다(`auth_attempts.reason`이 `password_required`).
 
-**비밀번호.** 숫자 4자리 고정이며 두 종류가 있습니다.
+**비밀번호.** 등록자마다 숫자 4자리 비밀번호를 하나씩 정합니다. 공용 비밀번호와 기본 비밀번호는 없습니다.
 
-| 종류 | 누구에게 쓰이나 | 정하는 방법 |
-|---|---|---|
-| 개인 비밀번호 | 그 등록자 한 명. 개인 비밀번호가 있는 사람은 공용 비밀번호로 통과할 수 없음 | 얼굴 등록이 끝나면 뜨는 창에서 같은 번호를 두 번 입력. 나중에는 **사용자 등록** 탭에서 이름을 고르고 **선택한 등록자 개인 비밀번호 설정** |
-| 공용 비밀번호 | 개인 비밀번호를 정하지 않은 등록자 전부 | 아래 명령. 기본값 `1234` |
+- 얼굴 등록이 끝나면 비밀번호 창이 뜹니다. 같은 번호를 두 번 입력하면 저장됩니다.
+- 나중에 정하거나 바꿀 때는 **사용자 등록** 탭에서 이름을 고르고 **선택한 등록자 비밀번호 설정**을 누릅니다.
+- 비밀번호 창은 얼굴로 고른 후보 본인의 비밀번호와만 비교합니다. 다른 등록자의 번호로는 통과할 수 없습니다.
+- 비밀번호를 정하지 않은 등록자는 비밀번호 구간에서 창 없이 실패 1회로 처리합니다(로그 `note`: `no password`).
+  정면 유사도가 통과 기준 이상이면 비밀번호와 상관없이 기존처럼 통과합니다.
+- 등록을 삭제하면 그 사람의 비밀번호도 함께 지워집니다.
 
-비밀번호 창은 얼굴로 고른 후보의 비밀번호와만 비교합니다. 등록을 삭제하면 그 사람의 개인 비밀번호도 함께 지워집니다.
-`password.json`은 비밀번호가 처음 필요할 때 만들어지고, 비밀번호 글자 대신 PBKDF2-SHA256 해시와 salt만
-(개인 비밀번호는 등록자 이름별로) 저장합니다. `.gitignore`에 넣어 저장소에 올라가지 않게 했습니다.
-시연 전에 공용 비밀번호를 꼭 바꾸세요. 파일을 지우면 개인 비밀번호가 모두 사라지고 공용 비밀번호는 다시 `1234`가 됩니다.
+`password.json`은 비밀번호를 처음 저장할 때 만들어지고, 비밀번호 글자 대신 등록자 이름별 PBKDF2-SHA256 해시와 salt만
+저장합니다. `.gitignore`에 넣어 저장소에 올라가지 않게 했습니다. 파일을 지우면 모든 등록자의 비밀번호가 사라집니다.
 
 ```powershell
 cd 5-result
-.\.venv\Scripts\python.exe password_store.py                    # 공용 비밀번호 변경
-.\.venv\Scripts\python.exe password_store.py --name 홍길동       # 홍길동의 개인 비밀번호 설정·변경
-.\.venv\Scripts\python.exe password_store.py --name 홍길동 --delete
-.\.venv\Scripts\python.exe password_store.py --list             # 개인 비밀번호가 있는 이름
+.\.venv\Scripts\python.exe password_store.py --name 홍길동            # 설정·변경
+.\.venv\Scripts\python.exe password_store.py --name 홍길동 --delete   # 삭제
+.\.venv\Scripts\python.exe password_store.py --list                  # 비밀번호를 정한 이름
 ```
 
 Raspberry Pi에서는 `setup_pi.sh`가 만든 가상환경의 `python`으로 같은 파일을 실행합니다.
-콘솔(`integrate.py enroll`)로 등록한 사람의 개인 비밀번호도 `--name`으로 정합니다.
+콘솔(`integrate.py enroll`)로 등록한 사람의 비밀번호도 `--name`으로 정합니다.
 
 **입력.** `app.py` 화면에서는 숫자패드 창이 뜨고 입력은 `*`로 가려집니다. 키보드 숫자·백스페이스·엔터·ESC도
 쓸 수 있습니다. 화면 없이 `integrate.py run`으로 실행하면 콘솔에서 한 줄로 입력받으며 글자가 화면에 보입니다.
@@ -208,7 +207,7 @@ Raspberry Pi에서는 `setup_pi.sh`가 만든 가상환경의 `python`으로 같
 |---|---|
 | `PASSWORD_PROMPT` | 비밀번호 입력 요청 |
 | `PASSWORD_OK` | 비밀번호 일치 |
-| `PASSWORD_FAIL` | 불일치(`note`: `mismatch`), 취소(`cancel`), 파일 오류 |
+| `PASSWORD_FAIL` | 불일치(`note`: `mismatch`), 취소(`cancel`), 비밀번호 미설정(`no password`), 파일 오류 |
 | `PASSWORD_TIMEOUT` | 제한 시간 초과 |
 
 ### 위조 방지 테스트

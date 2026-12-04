@@ -20,7 +20,7 @@
 #   (노트북: run.bat = run --show --no-gpio --no-voice / Pi: run)
 # 비밀번호 2차 인증: 정면 유사도가 비밀번호 구간이면 콘솔에서 비밀번호를 한 줄로 입력받는다(제한 시간 있음).
 #   콘솔 입력은 글자가 화면에 보인다. 가려서 입력하려면 숫자패드 창이 있는 app.py를 쓴다.
-#   등록자별 개인 비밀번호는 python 5-result/password_store.py --name 이름 으로 정한다(없으면 공용 비밀번호).
+#   등록자별 비밀번호는 python 5-result/password_store.py --name 이름 으로 정한다(정하지 않은 사람은 이 단계에서 실패).
 
 from pathlib import Path
 from contextlib import ExitStack
@@ -47,7 +47,7 @@ def load_stage5():
 
 stage5 = load_stage5()
 
-from password_store import (PasswordError, delete_password, ensure_password,  # 5-result 폴더(이 파일과 같은 위치)
+from password_store import (PasswordError, delete_password, has_password,  # 5-result 폴더(이 파일과 같은 위치)
                             verify_password)
 
 
@@ -259,7 +259,18 @@ def confirm_password(handler, result, console, preview=None):
     candidate, front = result.password_candidate, result.front_score
     if not candidate or front is None or not result.liveness_passed or result.authenticated_name is not None:
         raise RuntimeError('비밀번호 단계에 필요한 인증 정보가 올바르지 않습니다.')
-    ensure_password()
+    try:
+        known = has_password(candidate)
+        missing = 'no password'
+    except PasswordError as exc:   # 파일을 읽을 수 없으면 확인할 수 없으므로 열지 않음
+        known, missing = False, 'password file error'
+        print(f'안내: {exc}', file=sys.stderr)
+    if not known:                  # 비밀번호를 정하지 않은 등록자: 묻지 않고 실패
+        handler.log_password('PASSWORD_FAIL', candidate, front, note=missing)
+        if missing == 'no password':
+            print(f'  등록자 비밀번호가 없어 확인할 수 없습니다. python password_store.py --name "{candidate}" 로 정해 주세요.',
+                  file=sys.stderr, flush=True)
+        return None, f'password {missing}'
     seconds = handler.settings['password_timeout']
     handler.log_password('PASSWORD_PROMPT', candidate, front, note=f'front {front:.3f}')
     handler.voice.say_text('비밀번호를 입력하세요.')
@@ -270,7 +281,7 @@ def confirm_password(handler, result, console, preview=None):
     passed, reason = False, {'cancel': 'cancel', 'timeout': 'timeout'}.get(kind, 'mismatch')
     if kind == 'entered':
         try:
-            passed = verify_password(text, name=candidate)   # 개인 비밀번호가 있으면 그것으로만 확인
+            passed = verify_password(candidate, text)   # 얼굴로 고른 후보 본인의 비밀번호와만 비교
         except PasswordError as exc:   # 파일을 읽을 수 없으면 열지 않음
             reason = 'password file error'
             print(f'안내: {exc}', file=sys.stderr)
@@ -456,7 +467,7 @@ def cmd_enroll(args):
             if camera is not None:
                 cleanup.callback(camera.release)
     print(f'등록 완료: {args.name}', flush=True)
-    print(f'  개인 비밀번호 설정: python password_store.py --name "{args.name}" (정하지 않으면 공용 비밀번호 사용)',
+    print(f'  비밀번호 설정: python password_store.py --name "{args.name}" (정하기 전에는 비밀번호 단계에서 실패)',
           file=sys.stderr, flush=True)
 
 
@@ -473,9 +484,9 @@ def cmd_delete(args):
     stages.database.delete_user(stages.store, args.name)
     print(f'삭제 완료: {args.name}', flush=True)
     try:
-        delete_password(args.name)   # 개인 비밀번호도 함께 삭제
+        delete_password(args.name)   # 그 사람의 비밀번호도 함께 삭제
     except PasswordError as exc:
-        print(f'안내: 개인 비밀번호는 지우지 못했습니다. ({exc})', file=sys.stderr)
+        print(f'안내: 비밀번호는 지우지 못했습니다. ({exc})', file=sys.stderr)
 
 
 def parser():

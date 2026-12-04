@@ -45,7 +45,7 @@ from minifasnet import MiniFASNet
 from spoof_options import SpoofOptions
 from pipeline import ACCEPT_THRESHOLD, PASSWORD_MARGIN
 from password_dialog import NewPasswordDialog, PasswordDialog
-from password_store import PasswordError, delete_password, ensure_password, save_password, verify_password
+from password_store import PasswordError, delete_password, has_password, save_password, verify_password
 
 POSE_HINT_TEXT = {
     'raise_chin': '턱을 살짝 들어주세요',
@@ -469,7 +469,7 @@ class FaceApp:
         self.people.pack(fill="x")
         self.delete_button = ttk.Button(enroll_tab, text="선택한 등록 삭제", command=self.delete_person)
         self.delete_button.pack(fill="x", pady=(6, 2))
-        self.password_button = ttk.Button(enroll_tab, text="선택한 등록자 개인 비밀번호 설정", command=self.set_person_password)
+        self.password_button = ttk.Button(enroll_tab, text="선택한 등록자 비밀번호 설정", command=self.set_person_password)
         self.password_button.pack(fill="x", pady=(0, 4))
         self.grid_button = ttk.Button(enroll_tab, text='등록한 grid / 통합 3D 모델 보기', command=self.show_face_grid)
         self.grid_button.pack(fill='x', pady=3)
@@ -911,9 +911,9 @@ class FaceApp:
             self._refresh_people()
             self.status.set(f"‘{name}’의 등록을 삭제했습니다.")
             try:
-                delete_password(name)   # 개인 비밀번호도 함께 삭제
+                delete_password(name)   # 그 사람의 비밀번호도 함께 삭제
             except PasswordError as exc:
-                self.status.set(f"‘{name}’의 등록은 삭제했지만 개인 비밀번호는 지우지 못했습니다. ({exc})")
+                self.status.set(f"‘{name}’의 등록은 삭제했지만 비밀번호는 지우지 못했습니다. ({exc})")
 
     def set_person_password(self):
         if self.enrollment is not None or self.password_prompt is not None:
@@ -933,16 +933,17 @@ class FaceApp:
             self.new_password_dialog = None
             if self.closing:
                 return
-            if digits is None:
-                self.status.set(f"‘{name}’ 개인 비밀번호 설정을 건너뛰었습니다. "
-                                "이미 정한 번호가 있으면 그대로, 없으면 공용 비밀번호를 씁니다.")
-                return
             try:
-                save_password(digits, name=name)
+                if digits is not None:
+                    save_password(name, digits)
+                    self.status.set(f"‘{name}’의 비밀번호를 저장했습니다.")
+                elif has_password(name):
+                    self.status.set(f"‘{name}’의 비밀번호를 바꾸지 않았습니다. 이전 번호를 그대로 씁니다.")
+                else:
+                    self.status.set(f"‘{name}’의 비밀번호를 정하지 않았습니다. 정하기 전에는 비밀번호 단계에서 실패합니다. "
+                                    "‘사용자 등록’ 탭에서 정할 수 있습니다.")
             except PasswordError as exc:
                 self.status.set(str(exc))
-                return
-            self.status.set(f"‘{name}’의 개인 비밀번호를 저장했습니다.")
 
         self.new_password_dialog = NewPasswordDialog(self.root, name, done)
 
@@ -1088,35 +1089,47 @@ class FaceApp:
             raise RuntimeError("비밀번호 단계에 필요한 인증 정보가 올바르지 않습니다.")
         if self.password_prompt is not None or self.door.phase != "waiting" or self.door.completed:
             return
-        ensure_password()   # 파일이 없으면 기본 비밀번호로 생성, 읽을 수 없으면 창을 띄우지 않고 오류 처리
         self.worker.pause_event.set()
+        prompt = SimpleNamespace(candidate=candidate, front=front, frame=frame,
+                                 auth_ms=getattr(telemetry, "process_ms", None), dialog=None)
+        try:
+            known = has_password(candidate)
+        except PasswordError as exc:   # 파일을 읽을 수 없으면 확인할 수 없으므로 열지 않음
+            self._conclude_password(prompt, False, 'PASSWORD_FAIL', 'password file error', str(exc))
+            return
+        if not known:                  # 비밀번호를 정하지 않은 등록자: 창을 띄우지 않고 실패
+            self._conclude_password(prompt, False, 'PASSWORD_FAIL', 'no password',
+                                    "등록자 비밀번호가 없어 확인할 수 없습니다. ‘사용자 등록’ 탭에서 정해 주세요.")
+            return
         handler = self.door.handler
         handler.log_password('PASSWORD_PROMPT', candidate, front, note=f'front {front:.3f}')
-        self.password_prompt = SimpleNamespace(candidate=candidate, front=front, frame=frame,
-                                               auth_ms=getattr(telemetry, "process_ms", None), dialog=None)
+        self.password_prompt = prompt
         self.door_message.set("비밀번호 입력 대기")
         self.status.set(telemetry.status)
         self.indicators.phase.set("현재 단계: 얼굴 확인 → 비밀번호 2차 인증")
         self.indicators.set_stage(5, "비밀번호 입력 대기", "yellow")
         self.register_button.configure(state="disabled")
         handler.voice.say_text("비밀번호를 입력하세요.")
-        self.password_prompt.dialog = PasswordDialog(self.root, telemetry.status,
-                                                     self.door.settings['password_timeout'], self._finish_password)
+        prompt.dialog = PasswordDialog(self.root, telemetry.status,
+                                       self.door.settings['password_timeout'], self._finish_password)
 
     def _finish_password(self, kind, digits):
         prompt, self.password_prompt = self.password_prompt, None
         if prompt is None or self.closing:
             return
-        handler = self.door.handler
         passed, reason = False, {'cancel': 'cancel', 'timeout': 'timeout'}.get(kind, 'mismatch')
+        text = {'cancel': "비밀번호 입력 취소", 'timeout': "비밀번호 입력 시간 초과"}.get(kind, "비밀번호 불일치")
         if kind == 'entered':
             try:
-                passed = verify_password(digits, name=prompt.candidate)   # 개인 비밀번호가 있으면 그것으로만 확인
+                passed = verify_password(prompt.candidate, digits)   # 얼굴로 고른 후보 본인의 비밀번호와만 비교
             except PasswordError as exc:   # 파일을 읽을 수 없으면 맞는지 알 수 없으므로 열지 않음
-                reason = 'password file error'
-                self.status.set(str(exc))
+                reason, text = 'password file error', str(exc)
         event = 'PASSWORD_OK' if passed else 'PASSWORD_TIMEOUT' if kind == 'timeout' else 'PASSWORD_FAIL'
-        handler.log_password(event, prompt.candidate, prompt.front, note='' if passed else reason)
+        self._conclude_password(prompt, passed, event, reason, text)
+
+    def _conclude_password(self, prompt, passed, event, reason, text):
+        # 비밀번호 단계의 결과를 로그에 남기고 5단계로 넘긴다. 맞았을 때만 후보 이름을 넘긴다.
+        self.door.handler.log_password(event, prompt.candidate, prompt.front, note='' if passed else reason)
         started = self.door.start(time.monotonic(), prompt.candidate if passed else None, prompt.front,
                                   frame=prompt.frame, auth_ms=prompt.auth_ms,
                                   message=f'password ok · front {prompt.front:.3f}' if passed else f'password {reason}')
@@ -1133,10 +1146,10 @@ class FaceApp:
             self.indicators.phase.set("현재 단계: 비밀번호 확인 → 문 열림")
         else:
             self.door_message.set("인증 실패")
-            if reason != 'password file error':
-                self.status.set({'cancel': "비밀번호 입력 취소", 'timeout': "비밀번호 입력 시간 초과"}.get(reason, "비밀번호 불일치"))
+            self.status.set(text)
             self.indicators.phase.set("현재 단계: 비밀번호 실패 → 5단계 결과 처리")
         self.indicators.set_stage(5, "처리 중", "yellow")
+        self.register_button.configure(state="disabled")
         self._update_led()
 
     def _draw_guidance(self, telemetry):
@@ -1198,7 +1211,7 @@ class FaceApp:
             self.cancel_button.configure(text='등록 완료 · 나가기')
             self.grid_button.configure(state='normal')
             self.status.set(f'‘{telemetry.enrollment_completed}’ 등록 완료 · 4방향 grid·통합 3D 모델·임베딩 저장')
-            self._ask_new_password(telemetry.enrollment_completed)   # 이어서 개인 비밀번호 4자리 설정(건너뛰기 가능)
+            self._ask_new_password(telemetry.enrollment_completed)   # 이어서 이 등록자의 비밀번호 4자리 설정
         self.manual_capture_button.configure(state='normal' if telemetry.direction and not self.enrollment.error
                                              and not self.enrollment.completed else 'disabled')
         # Registration never renders authentication names, scores or stage 1-5 results.

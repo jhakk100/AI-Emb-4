@@ -2,8 +2,8 @@
 
 PasswordDialog    인증할 때: 제한 시간이 지나면 스스로 닫힌다.
                   on_done(kind, digits) · kind: 'entered'(확인) / 'cancel'(취소·창 닫기) / 'timeout'(시간 초과)
-NewPasswordDialog 등록자 개인 비밀번호를 정할 때: 같은 번호를 두 번 넣어야 한다. 제한 시간 없음.
-                  on_done(digits) · 건너뛰거나 닫으면 on_done(None)
+NewPasswordDialog 등록자 비밀번호를 정할 때: 같은 번호를 두 번 넣어야 한다. 제한 시간 없음.
+                  on_done(digits) · 나중에 정하기를 누르거나 닫으면 on_done(None)
 """
 
 import time
@@ -140,8 +140,7 @@ class NewPasswordDialog(Keypad):
     def __init__(self, root, name, on_done):
         self.name, self.on_done = name, on_done
         self.first = None
-        super().__init__(root, '개인 비밀번호 설정', f'‘{name}’의 개인 비밀번호 {MAX_LENGTH}자리',
-                         '건너뛰기 (공용 비밀번호 사용)')
+        super().__init__(root, '등록자 비밀번호 설정', f'‘{name}’의 비밀번호 {MAX_LENGTH}자리', '나중에 정하기')
         self.remaining.set('새 비밀번호를 입력하고 확인을 누르세요.')
 
     def submit(self):
