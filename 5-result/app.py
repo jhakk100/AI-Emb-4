@@ -44,8 +44,8 @@ from anti_spoof import SpoofSettings
 from minifasnet import MiniFASNet
 from spoof_options import SpoofOptions
 from pipeline import ACCEPT_THRESHOLD, PASSWORD_MARGIN
-from password_dialog import PasswordDialog
-from password_store import PasswordError, ensure_password, verify_password
+from password_dialog import NewPasswordDialog, PasswordDialog
+from password_store import PasswordError, delete_password, ensure_password, save_password, verify_password
 
 POSE_HINT_TEXT = {
     'raise_chin': '턱을 살짝 들어주세요',
@@ -295,6 +295,7 @@ class FaceApp:
         self.spoof_dialog = None
         self.last_spoof_summary = None
         self.password_prompt = None   # 비밀번호 2차 인증 창이 떠 있는 동안의 후보·정면 점수·사진
+        self.new_password_dialog = None   # 등록자 개인 비밀번호를 정하는 창
         self.session_id = 0
         self.closing = False
         self.last_frame_at = 0
@@ -467,7 +468,9 @@ class FaceApp:
         self.people = tk.Listbox(enroll_tab, height=3, font=("맑은 고딕", 11), exportselection=False)
         self.people.pack(fill="x")
         self.delete_button = ttk.Button(enroll_tab, text="선택한 등록 삭제", command=self.delete_person)
-        self.delete_button.pack(fill="x", pady=6)
+        self.delete_button.pack(fill="x", pady=(6, 2))
+        self.password_button = ttk.Button(enroll_tab, text="선택한 등록자 개인 비밀번호 설정", command=self.set_person_password)
+        self.password_button.pack(fill="x", pady=(0, 4))
         self.grid_button = ttk.Button(enroll_tab, text='등록한 grid / 통합 3D 모델 보기', command=self.show_face_grid)
         self.grid_button.pack(fill='x', pady=3)
 
@@ -907,6 +910,41 @@ class FaceApp:
                 return
             self._refresh_people()
             self.status.set(f"‘{name}’의 등록을 삭제했습니다.")
+            try:
+                delete_password(name)   # 개인 비밀번호도 함께 삭제
+            except PasswordError as exc:
+                self.status.set(f"‘{name}’의 등록은 삭제했지만 개인 비밀번호는 지우지 못했습니다. ({exc})")
+
+    def set_person_password(self):
+        if self.enrollment is not None or self.password_prompt is not None:
+            return
+        selected = self.people.curselection()
+        if not selected:
+            self.status.set("등록된 얼굴 목록에서 이름을 먼저 선택하세요.")
+            return
+        self._ask_new_password(self.people.get(selected[0]))
+
+    def _ask_new_password(self, name):
+        # 얼굴 등록이 끝났을 때와 '개인 비밀번호 설정' 버튼에서 사용. 저장은 번호를 두 번 맞게 넣었을 때만.
+        if self.new_password_dialog is not None and not self.new_password_dialog.finished:
+            return
+
+        def done(digits):
+            self.new_password_dialog = None
+            if self.closing:
+                return
+            if digits is None:
+                self.status.set(f"‘{name}’ 개인 비밀번호 설정을 건너뛰었습니다. "
+                                "이미 정한 번호가 있으면 그대로, 없으면 공용 비밀번호를 씁니다.")
+                return
+            try:
+                save_password(digits, name=name)
+            except PasswordError as exc:
+                self.status.set(str(exc))
+                return
+            self.status.set(f"‘{name}’의 개인 비밀번호를 저장했습니다.")
+
+        self.new_password_dialog = NewPasswordDialog(self.root, name, done)
 
     def _handle_frame(self, frame, faces, captured_at, fps, gate_status=None, gate_ready=True,
                       saved_count=None, telemetry=None):
@@ -1073,7 +1111,7 @@ class FaceApp:
         passed, reason = False, {'cancel': 'cancel', 'timeout': 'timeout'}.get(kind, 'mismatch')
         if kind == 'entered':
             try:
-                passed = verify_password(digits)
+                passed = verify_password(digits, name=prompt.candidate)   # 개인 비밀번호가 있으면 그것으로만 확인
             except PasswordError as exc:   # 파일을 읽을 수 없으면 맞는지 알 수 없으므로 열지 않음
                 reason = 'password file error'
                 self.status.set(str(exc))
@@ -1160,6 +1198,7 @@ class FaceApp:
             self.cancel_button.configure(text='등록 완료 · 나가기')
             self.grid_button.configure(state='normal')
             self.status.set(f'‘{telemetry.enrollment_completed}’ 등록 완료 · 4방향 grid·통합 3D 모델·임베딩 저장')
+            self._ask_new_password(telemetry.enrollment_completed)   # 이어서 개인 비밀번호 4자리 설정(건너뛰기 가능)
         self.manual_capture_button.configure(state='normal' if telemetry.direction and not self.enrollment.error
                                              and not self.enrollment.completed else 'disabled')
         # Registration never renders authentication names, scores or stage 1-5 results.
@@ -1388,6 +1427,8 @@ class FaceApp:
             prompt, self.password_prompt = self.password_prompt, None
             if prompt.dialog is not None:
                 prompt.dialog.close()
+        if self.new_password_dialog is not None:
+            self.new_password_dialog.close()
         self.root.withdraw()
         self.door.cancel()
         if self.worker:

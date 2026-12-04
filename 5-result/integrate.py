@@ -20,6 +20,7 @@
 #   (노트북: run.bat = run --show --no-gpio --no-voice / Pi: run)
 # 비밀번호 2차 인증: 정면 유사도가 비밀번호 구간이면 콘솔에서 비밀번호를 한 줄로 입력받는다(제한 시간 있음).
 #   콘솔 입력은 글자가 화면에 보인다. 가려서 입력하려면 숫자패드 창이 있는 app.py를 쓴다.
+#   등록자별 개인 비밀번호는 python 5-result/password_store.py --name 이름 으로 정한다(없으면 공용 비밀번호).
 
 from pathlib import Path
 from contextlib import ExitStack
@@ -46,7 +47,8 @@ def load_stage5():
 
 stage5 = load_stage5()
 
-from password_store import PasswordError, ensure_password, verify_password  # 5-result 폴더(이 파일과 같은 위치)
+from password_store import (PasswordError, delete_password, ensure_password,  # 5-result 폴더(이 파일과 같은 위치)
+                            verify_password)
 
 
 class Stages:
@@ -268,7 +270,7 @@ def confirm_password(handler, result, console, preview=None):
     passed, reason = False, {'cancel': 'cancel', 'timeout': 'timeout'}.get(kind, 'mismatch')
     if kind == 'entered':
         try:
-            passed = verify_password(text)
+            passed = verify_password(text, name=candidate)   # 개인 비밀번호가 있으면 그것으로만 확인
         except PasswordError as exc:   # 파일을 읽을 수 없으면 열지 않음
             reason = 'password file error'
             print(f'안내: {exc}', file=sys.stderr)
@@ -454,6 +456,8 @@ def cmd_enroll(args):
             if camera is not None:
                 cleanup.callback(camera.release)
     print(f'등록 완료: {args.name}', flush=True)
+    print(f'  개인 비밀번호 설정: python password_store.py --name "{args.name}" (정하지 않으면 공용 비밀번호 사용)',
+          file=sys.stderr, flush=True)
 
 
 def cmd_users(args):
@@ -468,6 +472,10 @@ def cmd_delete(args):
         raise RuntimeError(f'등록되지 않은 이름입니다: {args.name}')
     stages.database.delete_user(stages.store, args.name)
     print(f'삭제 완료: {args.name}', flush=True)
+    try:
+        delete_password(args.name)   # 개인 비밀번호도 함께 삭제
+    except PasswordError as exc:
+        print(f'안내: 개인 비밀번호는 지우지 못했습니다. ({exc})', file=sys.stderr)
 
 
 def parser():

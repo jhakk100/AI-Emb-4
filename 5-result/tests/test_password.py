@@ -1,6 +1,6 @@
 """비밀번호 2차 인증: 정면 유사도 구간 판정, 해시 저장, 입력 창, 5단계 연결과 로그."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import csv
 from io import StringIO
 import json
@@ -256,32 +256,104 @@ class PasswordStoreTests(unittest.TestCase):
         text = self.path.read_text(encoding='utf-8')
         record = json.loads(text)
         self.assertNotIn('1234', text)
-        self.assertEqual(set(record), {'algorithm', 'iterations', 'salt', 'hash'})
+        self.assertEqual(set(record), {'algorithm', 'iterations', 'salt', 'hash', 'users'})
+        self.assertEqual(record['users'], {})
         self.assertEqual(record['algorithm'], 'pbkdf2_sha256')
         self.assertEqual(len(bytes.fromhex(record['hash'])), 32)
         self.assertTrue(password_store.uses_default_password(self.path))
 
     def test_changed_password_replaces_default_and_salt_differs_each_time(self):
-        save_password('86420', self.path)
+        save_password('8642', self.path)
         first = json.loads(self.path.read_text(encoding='utf-8'))
-        self.assertTrue(verify_password('86420', self.path))
+        self.assertTrue(verify_password('8642', self.path))
         self.assertFalse(verify_password('1234', self.path))
         self.assertFalse(password_store.uses_default_password(self.path))
-        self.assertNotIn('86420', self.path.read_text(encoding='utf-8'))
-        save_password('86420', self.path)
+        self.assertNotIn('8642', self.path.read_text(encoding='utf-8'))
+        save_password('8642', self.path)
         second = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertNotEqual((first['salt'], first['hash']), (second['salt'], second['hash']))
 
-    def test_only_four_to_eight_digits_are_accepted(self):
-        for bad in ('', '123', '123456789', '12a4', '12 4', '１２３４', None, 1234):
+    def test_only_exactly_four_digits_are_accepted(self):
+        self.assertEqual((password_store.MIN_LENGTH, password_store.MAX_LENGTH), (4, 4))
+        for bad in ('', '123', '12345', '12345678', '12a4', '12 4', '１２３４', None, 1234):
             with self.subTest(password=bad):
                 self.assertFalse(verify_password(bad, self.path))
                 with self.assertRaises(PasswordError):
                     save_password(bad, self.path)
+                with self.assertRaises(PasswordError):
+                    save_password(bad, self.path, name='owner')
+
+    def test_personal_password_is_the_only_one_that_opens_for_its_owner(self):
+        save_password('2580', self.path, name='홍길동')
+        self.assertTrue(verify_password('2580', self.path, name='홍길동'))
+        self.assertFalse(verify_password('1234', self.path, name='홍길동'))   # 공용 비밀번호로는 통과할 수 없음
+        self.assertTrue(verify_password('1234', self.path, name='guest'))    # 개인 비밀번호가 없으면 공용
+        self.assertFalse(verify_password('2580', self.path, name='guest'))   # 남의 개인 비밀번호는 쓸 수 없음
+        self.assertFalse(verify_password('2580', self.path))
+        text = self.path.read_text(encoding='utf-8')
+        self.assertNotIn('2580', text)
+        self.assertIn('홍길동', text)
+        self.assertTrue(password_store.has_personal_password('홍길동', self.path))
+        self.assertFalse(password_store.has_personal_password('guest', self.path))
+        self.assertEqual(password_store.personal_names(self.path), ['홍길동'])
+
+    def test_shared_and_personal_passwords_change_independently_and_delete_falls_back(self):
+        save_password('2580', self.path, name='owner')
+        save_password('1357', self.path, name='team')
+        save_password('9999', self.path)
+        self.assertTrue(verify_password('2580', self.path, name='owner'))
+        self.assertTrue(verify_password('1357', self.path, name='team'))
+        self.assertFalse(verify_password('1357', self.path, name='owner'))
+        self.assertTrue(verify_password('9999', self.path, name='guest'))
+        save_password('2468', self.path, name='owner')
+        self.assertFalse(verify_password('2580', self.path, name='owner'))
+        self.assertTrue(verify_password('2468', self.path, name='owner'))
+        self.assertTrue(verify_password('9999', self.path))
+        self.assertTrue(password_store.delete_password('owner', self.path))
+        self.assertFalse(password_store.delete_password('owner', self.path))
+        self.assertFalse(verify_password('2468', self.path, name='owner'))
+        self.assertTrue(verify_password('9999', self.path, name='owner'))
+        self.assertTrue(verify_password('1357', self.path, name='team'))
+        with self.assertRaises(PasswordError):
+            save_password('1111', self.path, name=' ')
+
+    def test_older_file_without_personal_passwords_still_works(self):
+        save_password('8642', self.path)
+        record = json.loads(self.path.read_text(encoding='utf-8'))
+        record.pop('users')
+        self.path.write_text(json.dumps(record), encoding='utf-8')
+        self.assertTrue(verify_password('8642', self.path, name='owner'))
+        save_password('2580', self.path, name='owner')
+        self.assertTrue(verify_password('2580', self.path, name='owner'))
+        self.assertTrue(verify_password('8642', self.path))
+
+    def test_deleting_without_a_file_creates_nothing(self):
+        self.assertFalse(password_store.delete_password('owner', self.path))
+        self.assertFalse(self.path.exists())
+
+    def test_command_line_sets_lists_and_deletes(self):
+        answers = iter(['2580', '2580', '1357', '1358', '9999', '9999'])
+        with patch.object(password_store, 'PASSWORD_PATH', self.path), \
+                patch('password_store.getpass.getpass', side_effect=lambda prompt: next(answers)), \
+                redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as errors:
+            self.assertEqual(password_store.main(['--name', 'owner']), 0)
+            self.assertEqual(password_store.main(['--name', 'team']), 1)   # 두 입력이 다름
+            self.assertEqual(password_store.main([]), 0)
+            self.assertEqual(password_store.main(['--list']), 0)
+            self.assertEqual(password_store.main(['--delete']), 1)
+            self.assertEqual(password_store.main(['--name', 'owner', '--delete']), 0)
+            self.assertEqual(password_store.main(['--list']), 0)
+        self.assertIn('두 입력이 서로 다릅니다', errors.getvalue())
+        self.assertIn('개인 비밀번호가 있는 등록자가 없습니다', output.getvalue())
+        self.assertNotIn('2580', output.getvalue() + errors.getvalue())
+        self.assertTrue(verify_password('9999', self.path, name='owner'))
+        self.assertFalse(password_store.has_personal_password('team', self.path))
 
     def test_damaged_file_fails_closed(self):
         for text in ('', '{}', '[]', '{"algorithm":"pbkdf2_sha256","iterations":1,"salt":"00","hash":"00"}',
-                     '{"algorithm":"plain","password":"1234"}'):
+                     '{"algorithm":"plain","password":"1234"}',
+                     '{"algorithm":"pbkdf2_sha256","iterations":200000,"salt":"' + '00'*16 + '","hash":"' + '00'*32
+                     + '","users":{"owner":{"salt":"00"}}}'):
             with self.subTest(text=text):
                 self.path.write_text(text, encoding='utf-8')
                 with self.assertRaises(PasswordError):
@@ -358,7 +430,7 @@ class ConsolePasswordTests(unittest.TestCase):
     def confirm(self, answer):
         console = Mock()
         console.ask.return_value = answer
-        with patch('integrate.verify_password', side_effect=lambda text: verify_password(text, self.path)), \
+        with patch('integrate.verify_password', side_effect=lambda text, name=None: verify_password(text, self.path, name)), \
                 patch('integrate.ensure_password'), redirect_stderr(StringIO()):
             return self.integrate.confirm_password(self.handler, self.result, console)
 
@@ -370,6 +442,12 @@ class ConsolePasswordTests(unittest.TestCase):
         self.assertEqual(name, 'owner')
         self.assertIn('password ok', note)
         self.assertEqual(self.events(), ['PASSWORD_PROMPT', 'PASSWORD_OK'])
+
+    def test_candidate_with_a_personal_password_cannot_use_the_shared_one(self):
+        save_password('1357', self.path, name='owner')
+        self.assertIsNone(self.confirm(('entered', '2580'))[0])
+        self.assertEqual(self.confirm(('entered', '1357'))[0], 'owner')
+        self.assertEqual(self.events(), ['PASSWORD_PROMPT', 'PASSWORD_FAIL', 'PASSWORD_PROMPT', 'PASSWORD_OK'])
 
     def test_wrong_cancelled_and_late_answers_return_no_name(self):
         for answer, event in ((('entered', '0000'), 'PASSWORD_FAIL'), (('cancel', ''), 'PASSWORD_FAIL'),
@@ -412,7 +490,7 @@ class ConsolePasswordTests(unittest.TestCase):
         with patch('integrate.Stages', return_value=stages), patch('integrate.Camera', return_value=camera), \
                 patch('integrate.stage5.ResultHandler', return_value=handler), \
                 patch('integrate.ConsoleInput', return_value=console), patch('integrate.ensure_password'), \
-                patch('integrate.verify_password', side_effect=lambda text: verify_password(text, self.path)), \
+                patch('integrate.verify_password', side_effect=lambda text, name=None: verify_password(text, self.path, name)), \
                 redirect_stderr(StringIO()), patch('builtins.print'):
             self.integrate.cmd_run(args)
         handler.handle.assert_called_once()
@@ -510,8 +588,10 @@ class PasswordWindowTests(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.path = Path(self.temp.name) / 'password.json'
         save_password('2580', self.path)
-        for name, function in (('verify_password', verify_password), ('ensure_password', password_store.ensure_password)):
-            patcher = patch(f'app.{name}', side_effect=lambda *args, function=function: function(*args, self.path))
+        for name, function in (('verify_password', verify_password), ('ensure_password', password_store.ensure_password),
+                               ('save_password', save_password), ('delete_password', password_store.delete_password)):
+            patcher = patch(f'app.{name}', side_effect=lambda *args, function=function, **options:
+                            function(*args, self.path, **options))
             patcher.start()
             self.addCleanup(patcher.stop)
         self.door = Mock(phase='waiting', completed=False, processing=False, settings={'password_timeout': 15.})
@@ -561,12 +641,8 @@ class PasswordWindowTests(unittest.TestCase):
 
     def test_input_is_masked_limited_and_erasable(self):
         dialog = self.show()
-        for digit in '258011111':
+        for digit in '258011111':   # 4자리까지만 들어감
             dialog.press(digit)
-        self.assertEqual(dialog.masked.get(), '*' * 8)
-        self.assertEqual(dialog.digits, '25801111')
-        for _ in range(4):
-            dialog.erase()
         self.assertEqual((dialog.digits, dialog.masked.get()), ('2580', '****'))
         dialog._key(SimpleNamespace(keysym='BackSpace', char='\x08'))
         self.assertEqual(dialog.digits, '258')
@@ -590,6 +666,90 @@ class PasswordWindowTests(unittest.TestCase):
         self.assertEqual(self.events(), ['PASSWORD_PROMPT', 'PASSWORD_OK'])
         self.assertEqual(self.ui.door_message.get(), '문이 열렸습니다.')
         self.assertIn('비밀번호 확인', self.ui.status.get())
+
+    def test_personal_password_replaces_the_shared_one_for_that_person_only(self):
+        save_password('1357', self.path, name='owner')
+        dialog = self.show()
+        for digit in '2580':          # 공용 비밀번호
+            dialog.press(digit)
+        dialog.submit()
+        self.assertIsNone(self.door.start.call_args.args[1])
+        dialog = self.show()
+        for digit in '1357':
+            dialog.press(digit)
+        dialog.submit()
+        self.assertEqual(self.door.start.call_args.args[1], 'owner')
+        dialog = self.show(password_candidate='team')   # 개인 비밀번호가 없는 사람은 공용
+        for digit in '2580':
+            dialog.press(digit)
+        dialog.submit()
+        self.assertEqual(self.door.start.call_args.args[1], 'team')
+        dialog = self.show(password_candidate='team')   # 남의 개인 비밀번호로는 열리지 않음
+        for digit in '1357':
+            dialog.press(digit)
+        dialog.submit()
+        self.assertIsNone(self.door.start.call_args.args[1])
+
+    def enter(self, dialog, digits):
+        for digit in digits:
+            dialog.press(digit)
+        dialog.submit()
+
+    def test_finished_enrollment_asks_for_a_personal_password_entered_twice(self):
+        self.ui.enrollment = SimpleNamespace(name='new', samples=[], error=None, completed=False, direction=None)
+        telemetry = FrameResult([], False, 'done', 0, 0, 0, 1, 0, purpose='enroll', power_mode='enrollment',
+                                processing_size=(1920, 1080), enrollment_completed='new', enrollment_count=12,
+                                session_id=self.ui.session_id)
+        self.ui._handle_enrollment_frame(np.zeros((1080, 1920, 3), np.uint8), 1., 20., telemetry)
+        dialog = self.ui.new_password_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.name, 'new')
+        self.door.start.assert_not_called()
+        self.enter(dialog, '135')                 # 4자리가 아니면 넘어가지 않음
+        self.assertIsNone(dialog.first)
+        self.enter(dialog, '7')
+        self.assertEqual((dialog.first, dialog.digits), ('1357', ''))
+        self.enter(dialog, '1358')                # 두 번째가 다르면 처음부터
+        self.assertIsNone(dialog.first)
+        self.assertTrue(dialog.window.winfo_exists())
+        self.assertFalse(password_store.has_personal_password('new', self.path))
+        self.enter(dialog, '1357')
+        self.enter(dialog, '1357')
+        self.assertFalse(dialog.window.winfo_exists())
+        self.assertIsNone(self.ui.new_password_dialog)
+        self.assertTrue(verify_password('1357', self.path, name='new'))
+        self.assertFalse(verify_password('2580', self.path, name='new'))
+        self.assertIn('저장', self.ui.status.get())
+
+    def test_skipping_the_personal_password_keeps_the_shared_one(self):
+        self.ui._ask_new_password('owner')
+        dialog = self.ui.new_password_dialog
+        self.ui._ask_new_password('other')        # 창이 떠 있는 동안에는 새로 띄우지 않음
+        self.assertIs(self.ui.new_password_dialog, dialog)
+        self.enter(dialog, '1357')
+        dialog.cancel()
+        self.assertFalse(dialog.window.winfo_exists())
+        self.assertFalse(password_store.has_personal_password('owner', self.path))
+        self.assertTrue(verify_password('2580', self.path, name='owner'))
+        self.assertIn('건너뛰었습니다', self.ui.status.get())
+
+    def test_button_sets_password_for_the_selected_person_and_delete_removes_it(self):
+        self.ui.store.enroll_directional('owner', profile())
+        self.ui._refresh_people()
+        self.ui.set_person_password()             # 선택하지 않으면 창이 뜨지 않음
+        self.assertIsNone(self.ui.new_password_dialog)
+        self.ui.people.selection_set(0)
+        self.ui.set_person_password()
+        dialog = self.ui.new_password_dialog
+        self.assertEqual(dialog.name, 'owner')
+        self.enter(dialog, '2468')
+        self.enter(dialog, '2468')
+        self.assertTrue(verify_password('2468', self.path, name='owner'))
+        self.ui.people.selection_set(0)
+        with patch('app.messagebox.askyesno', return_value=True):
+            self.ui.delete_person()
+        self.assertNotIn('owner', self.ui.store.people)
+        self.assertFalse(password_store.has_personal_password('owner', self.path))
 
     def test_wrong_password_is_one_failed_attempt(self):
         dialog = self.show()
