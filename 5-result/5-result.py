@@ -1,7 +1,7 @@
 # Raspberry Pi 5 8GB / Windows: set5.json 설정 사용. 출입 시도마다 결과(OPENED 등) 한 줄 출력.
-# 필수 모듈: 없음. OpenCV(cv2)는 결과 사진 저장용, gpiozero RGBLED·Buzzer·Button은 선택 사항.
+# OpenCV는 결과 사진 저장용이며, Raspberry Pi GPIO 모드는 gpiozero를 사용한다.
 # from_stage4((이름 또는 None, 점수 또는 None), frame) -> AuthResult, handle(AuthResult) -> Action.
-# 성공: 초록 지속. 실패: 빨강 + 부저. 3회 실패: 빨강 깜빡임 + 버튼 대기. (대기 흰색·준비 노랑은 1단계)
+# 성공: 초록과 짧은 부저 두 번. 실패: 빨강과 긴 부저 세 번. 3회 실패: 빨강 점멸과 버튼 대기.
 # 비밀번호 2차 인증: 입력을 받는 쪽(app.py·integrate.py)이 확인을 끝낸 뒤 (이름 또는 None, 정면 점수)로
 # from_stage4()를 부른다. 진행 기록은 log_password()로 같은 보안 로그에 남긴다.
 
@@ -20,6 +20,9 @@ import subprocess
 import sys
 import threading
 import time
+
+from gpio_outputs import gpio_supported, load_gpio, make_buzzer, make_led, read_buzzer_duty_cycle
+
 try:
     import cv2
 except ModuleNotFoundError as exc:
@@ -120,6 +123,7 @@ def load_set5(path=PRESET_PATH):
         if data['buzzer_type'] not in ('active', 'passive'):
             raise ValueError('buzzer_type은 "active" 또는 "passive"여야 합니다.')
         result['buzzer_type'] = data['buzzer_type']
+        result['buzzer_pwm_duty_cycle'] = read_buzzer_duty_cycle(data)
         if not isinstance(data['log_path'], str) or not data['log_path']:
             raise ValueError('log_path는 비어 있지 않은 문자열이어야 합니다.')
         result['log_path'] = Path(__file__).resolve().parent / data['log_path']  # 상대 경로는 이 폴더 기준
@@ -137,6 +141,7 @@ except RuntimeError as exc:
     raise
 
 LOG_FIELDS = ['time', 'event', 'user_id', 'score', 'retry', 'auth_ms', 'snapshot', 'note']
+CHIME_GAP_SECONDS = 0.1
 # 비밀번호 2차 인증 기록. score 칸에는 정면 유사도, user_id 칸에는 얼굴로 고른 후보 이름이 들어감.
 PASSWORD_EVENTS = ('PASSWORD_PROMPT', 'PASSWORD_OK', 'PASSWORD_FAIL', 'PASSWORD_TIMEOUT')
 SOUND_DIR = Path(__file__).with_name('sounds')  # <키>.wav가 있으면 espeak-ng 대신 재생
@@ -149,27 +154,19 @@ MESSAGES = {
 
 
 def make_devices(settings=None, enabled=True):
-    # gpiozero가 없거나(Windows 등) enabled=False(--no-gpio)면 (None, None, None).
-    # 핀·극성·부저 종류는 set5.json 기준. 돌려준 led는 1단계 prepare_camera(led=led)에도 그대로 넘김.
     settings = settings or SET5
-    if not enabled:
+    if not enabled or not gpio_supported():
         return None, None, None
     try:
-        from gpiozero import RGBLED, Buzzer, TonalBuzzer, Button
-    except ModuleNotFoundError:
-        return None, None, None
-    created = []
-    try:
-        led = RGBLED(settings['pin_led_red'], settings['pin_led_green'], settings['pin_led_blue'],
-                     active_high=settings['led_active_high'])
-        created.append(led)
-        buzzer = (TonalBuzzer(settings['pin_buzzer']) if settings['buzzer_type'] == 'passive'
-                  else Buzzer(settings['pin_buzzer']))
-        created.append(buzzer)
-        button = Button(settings['pin_button'], pull_up=settings['button_pull_up'], bounce_time=0.05)
+        gpio = load_gpio()
+        with ExitStack() as cleanup:
+            led = make_led(settings, gpio)
+            cleanup.callback(led.close)
+            buzzer = make_buzzer(settings, gpio)
+            cleanup.callback(buzzer.close)
+            button = gpio.Button(settings['pin_button'], pull_up=settings['button_pull_up'], bounce_time=0.05)
+            cleanup.pop_all()
     except Exception as exc:
-        for device in reversed(created):  # 일부만 만들어졌으면 먼저 정리
-            device.close()
         raise RuntimeError(f'GPIO 장치를 열 수 없습니다. 핀 번호와 배선을 확인하세요. ({exc})') from exc
     return led, buzzer, button
 
@@ -319,26 +316,32 @@ class ResultHandler:
     def _success(self, result):
         self.reset_session()
         self._color((0, 1, 0))
-        self.voice.say('success')
-        snap = self._snapshot('success', result) if self.settings['snapshot_on_success'] else ''
-        self._log('AUTH_SUCCESS', result, retry=0, snapshot=snap, note=result.message or 'door open')
-        self.cancel_event.wait(self.settings['unlock_seconds'])
-        self._off()
+        closes_at = time.monotonic() + self.settings['unlock_seconds']
+        try:
+            self._opening_chime()
+            self.voice.say('success')
+            snap = self._snapshot('success', result) if self.settings['snapshot_on_success'] else ''
+            self._log('AUTH_SUCCESS', result, retry=0, snapshot=snap, note=result.message or 'door open')
+            self.cancel_event.wait(max(0, closes_at - time.monotonic()))
+        finally:
+            self._off()
         return Action.OPENED
 
     def _fail(self, result):
         self.fail_count += 1
         self.last_fail = time.monotonic()
         self._color((1, 0, 0))
-        self._beep(self.settings['fail_beep_seconds'])
         snap = self._snapshot('fail', result) if self.settings['snapshot_on_fail'] else ''
         self._log('AUTH_FAIL', result, retry=self.fail_count, snapshot=snap, note=result.message)
-        if self.fail_count < self.settings['max_retries']:
+        if self.fail_count >= self.settings['max_retries']:
+            return self._manual()
+        try:
+            self._failure_chime()
             self.voice.say('retry')
             self.cancel_event.wait(1)
+        finally:
             self._off()
-            return Action.RETRY
-        return self._manual()
+        return Action.RETRY
 
     def _manual(self):
         # 재시도 초과: 경보 -> 버튼 대기 -> 수동 개방 또는 잠금 유지. 버튼이 없으면 무조건 잠금.
@@ -351,12 +354,9 @@ class ResultHandler:
             if self.led is not None:
                 self.led.blink(on_time=0.3, off_time=0.3, on_color=(1, 0, 0),
                                off_color=(0, 0, 0), background=True)
-            self.voice.say('manual')
-            for _ in range(self.settings['alarm_beeps']):
-                if pressed_event.is_set() or self.cancel_event.is_set():
-                    break
-                self._beep(0.2)
-                self.cancel_event.wait(0.2)
+            self._failure_chime()
+            if not pressed_event.is_set() and not self.cancel_event.is_set():
+                self.voice.say('manual')
             deadline = time.monotonic() + self.settings['manual_timeout']
             while not pressed_event.is_set() and not self.cancel_event.is_set():
                 remaining = deadline - time.monotonic()
@@ -367,13 +367,19 @@ class ResultHandler:
         finally:
             if self.button is not None:
                 self.button.when_pressed = None
-        self._off()
+            self._off()
         self.reset_session()
+        if pressed and self.buzzer is not None:
+            pressed = not self.cancel_event.wait(CHIME_GAP_SECONDS)
         if pressed:
             self._color((0, 1, 0))
-            self._log('MANUAL_OPEN', note='button override')
-            self.cancel_event.wait(self.settings['unlock_seconds'])
-            self._off()
+            closes_at = time.monotonic() + self.settings['unlock_seconds']
+            try:
+                self._opening_chime()
+                self._log('MANUAL_OPEN', note='button override')
+                self.cancel_event.wait(max(0, closes_at - time.monotonic()))
+            finally:
+                self._off()
             return Action.MANUAL_OPEN
         self.voice.say('locked')
         self._log('MANUAL_TIMEOUT', note='no button' if self.button is None else 'stay locked')
@@ -395,17 +401,27 @@ class ResultHandler:
             self.led.off()
 
     def _beep(self, seconds):
-        if self.buzzer is None:
-            self.cancel_event.wait(seconds)
-            return
-        if self.settings['buzzer_type'] == 'passive':
-            self.buzzer.play(880.0)  # 수동 부저는 주파수를 줘야 소리남
-            self.cancel_event.wait(seconds)
-            self.buzzer.stop()
-        else:
+        try:
             self.buzzer.on()
             self.cancel_event.wait(seconds)
+        finally:
             self.buzzer.off()
+
+    def _play_chime(self, pulses, seconds):
+        if self.buzzer is None:
+            return
+        for pulse in range(pulses):
+            if pulse and self.cancel_event.wait(CHIME_GAP_SECONDS):
+                return
+            if self.cancel_event.is_set():
+                return
+            self._beep(seconds)
+
+    def _opening_chime(self):
+        self._play_chime(2, 0.1)
+
+    def _failure_chime(self):
+        self._play_chime(self.settings['alarm_beeps'], self.settings['fail_beep_seconds'])
 
     def _log(self, event, result=None, retry='', snapshot='', note=''):
         user_id = score = auth_ms = ''

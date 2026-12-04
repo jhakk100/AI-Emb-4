@@ -29,13 +29,14 @@ from face_core import DEFAULT_THRESHOLD, FaceEngine, REGISTRATION_SAMPLES, open_
 from models import ensure_models
 from authenticate import authenticate_face
 from database import delete_user, initialize_database
-from stage5_cycle import Stage5Cycle
+from stage5_cycle import Stage5Cycle, stage5
 from capture_control import (CAMERA_FPS_CHOICES, CAMERA_RESOLUTIONS, STANDBY_PROFILE, CaptureProfile,
                              EnrollmentResolutionGate, frame_delay, prepare_frame, resolution_label)
 from camera_session import CameraSession
 from enrollment import FACE_GUIDE_RADII
 from guided_capture import LABELS
-from status_panel import StatusPanel
+from status_panel import GPIO_COLORS, StatusPanel
+from gpio_panel import GpioPanel
 from face_grid import draw_mesh_preview, render_grids, render_fused_model, grid_triangles
 from pose_defaults import load_default_preset
 from auth_diagnostics import ATTEMPT_LIMIT, AuthDiagnostics
@@ -296,6 +297,8 @@ class FaceApp:
         self.last_spoof_summary = None
         self.password_prompt = None   # 비밀번호 2차 인증 창이 떠 있는 동안의 후보·정면 점수·사진
         self.new_password_dialog = None   # 등록자 개인 비밀번호를 정하는 창
+        self.gpio_test_timer = None
+        self.gpio_test_caption = None
         self.session_id = 0
         self.closing = False
         self.last_frame_at = 0
@@ -304,7 +307,6 @@ class FaceApp:
         self.crop_photo = None
         self.applied_save_interval = 1.0
         self.save_interval = tk.StringVar(value="1.0")
-        self.save_policy_text = tk.StringVar(value="두 방향이 모두 통과하면 사진 2장을 함께 저장")
         self.save_activity = tk.StringVar(value="DB 저장 대기")
         self.last_saved_at = 0
         self.last_matched = False
@@ -336,6 +338,9 @@ class FaceApp:
         self.preset_text = tk.StringVar(value=f'기본 자세 보정: {preset.name}' if preset else '기본 자세 보정: 일반 설정')
         self._build()
         self._refresh_people()
+        if isinstance(self.door.gpio_error, str):
+            self.status.set(self.door.gpio_error)
+        self._update_led()
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind('<KeyPress>', self._enrollment_key_press, add='+')
         root.bind('<KeyRelease>', self._enrollment_key_release, add='+')
@@ -351,66 +356,86 @@ class FaceApp:
 
     def _build(self):
         self.root.title("얼굴 출입")
-        self.root.geometry("1060x940")
-        self.root.minsize(1020, 900)
-        self.root.configure(bg="#f4f6fa")
+        width = min(1000, self.root.winfo_screenwidth()-60)
+        height = min(760, self.root.winfo_screenheight()-80)
+        self.root.geometry(f'{max(600, width)}x{max(450, height)}')
+        self.root.minsize(600, 450)
+        self.root.configure(bg='#f1f5f9')
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("TFrame", background="#f4f6fa")
-        style.configure("TLabel", background="#f4f6fa", font=("맑은 고딕", 10))
-        style.configure("TButton", font=("맑은 고딕", 10), padding=4)
+        style.configure('TFrame', background='#f1f5f9')
+        style.configure('TLabel', background='#f1f5f9', foreground='#142033', font=('맑은 고딕', 10))
+        style.configure('TButton', font=('맑은 고딕', 10), padding=(9, 5))
+        style.configure('Primary.TButton', background='#13645c', foreground='white', padding=(12, 6))
+        style.map('Primary.TButton', background=[('disabled', '#e0e7ed'), ('active', '#0c524b')],
+                  foreground=[('disabled', '#63788b')])
         style.configure("Result.TLabel", font=("맑은 고딕", 13, "bold"))
 
         outer = ttk.Frame(self.root, padding=16)
         outer.pack(fill="both", expand=True)
 
         toolbar = ttk.Frame(outer)
-        toolbar.pack(fill="x", pady=(0, 8))
-        self.start_button = ttk.Button(toolbar, text="카메라 시작", command=self.start_camera)
-        self.start_button.pack(side="left")
-        self.stop_button = ttk.Button(toolbar, text="카메라 중지", command=self.stop_camera, state="disabled")
-        self.stop_button.pack(side="left", padx=(6, 0))
+        toolbar.pack(fill="x", pady=(0, 10))
         self.options_button = ttk.Button(toolbar, text="옵션", command=self.toggle_options)
         self.options_button.pack(side="right")
+        self.stop_button = ttk.Button(toolbar, text="중지", command=self.stop_camera, state="disabled")
+        self.stop_button.pack(side='right', padx=(6, 6))
+        self.start_button = ttk.Button(toolbar, text='카메라 시작', style='Primary.TButton', command=self.start_camera)
+        self.start_button.pack(side='right')
 
-        content = ttk.Frame(outer)
-        content.pack(fill="both", expand=True)
-        left, right = ttk.Frame(content), ttk.Frame(content, padding=(20, 0, 0, 0))
-        content.columnconfigure(0, weight=1)
-        content.rowconfigure(0, weight=1)
-        left.grid(row=0, column=0, sticky="nsew")
-        right.grid(row=0, column=1, sticky="ns")
-        self.options_panel = right
-        self.options_panel.grid_remove()
-
-        self.indicators = StatusPanel(left)
-        self.indicators.pack(fill="x", pady=(0, 6))
-        ttk.Label(left, textvariable=self.power_text, foreground="#0369a1", wraplength=640).pack(anchor="w", pady=(0, 6))
-        self.canvas = tk.Canvas(left, width=640, height=480, bg="#141d2d", highlightthickness=0)
-        self.canvas.pack(anchor="n")
+        self.canvas = tk.Canvas(outer, width=640, height=480, bg='#101b29', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
         self._placeholder()
-        ttk.Label(left, textvariable=self.door_message, foreground="#166534",
-                  font=("맑은 고딕", 16, "bold"), wraplength=640).pack(anchor="w", pady=(6, 0))
-        ttk.Label(left, textvariable=self.result, style="Result.TLabel", wraplength=640).pack(anchor="w", pady=(6, 3))
-        ttk.Label(left, textvariable=self.status, wraplength=640).pack(anchor="w")
+        self.canvas.bind('<Configure>', self._resize_placeholder)
+        summary = ttk.Frame(outer)
+        summary.pack(fill='x', pady=(10, 4))
+        ttk.Label(summary, textvariable=self.door_message, foreground='#13645c',
+                  font=('맑은 고딕', 15, 'bold'), wraplength=490).pack(side='left')
+        self.manual_button = ttk.Button(summary, textvariable=self.manual_text, command=self.press_manual, state='disabled')
+        self.manual_button.pack(side='right')
+        self.indicators = StatusPanel(outer, led_parent=toolbar)
+        self.indicators.pack(fill='x')
 
-        ttk.Label(right, text="작동 모드", style="Result.TLabel").pack(anchor="w")
-        ttk.Label(right, textvariable=self.preset_text, foreground='#7e22ce').pack(anchor='w')
-        mode_row = ttk.Frame(right)
+        self._build_options()
+
+    def _build_options(self):
+        self.options_window = tk.Toplevel(self.root)
+        self.options_window.withdraw()
+        self.options_window.title('옵션')
+        self.options_window.transient(self.root)
+        self.options_window.protocol('WM_DELETE_WINDOW', self._hide_options)
+        self.options_window.bind('<KeyPress>', self._enrollment_key_press, add='+')
+        self.options_window.bind('<KeyRelease>', self._enrollment_key_release, add='+')
+        actions = ttk.Frame(self.options_window)
+        actions.pack(fill='x', padx=8, pady=(8, 0))
+        self.spoof_button = ttk.Button(actions, text='위조 방지 테스트', command=self.show_spoof_options)
+        self.spoof_button.pack(side='right')
+        pages = ttk.Notebook(self.options_window)
+        pages.pack(fill='both', expand=True, padx=8, pady=8)
+        camera_page = ttk.Frame(pages, padding=12)
+        right = ttk.Frame(pages, padding=7)
+        self.gpio_panel = GpioPanel(pages, stage5.SET5, self.toggle_gpio, self.run_gpio_test)
+        pages.add(right, text='인증·등록')
+        pages.add(camera_page, text='카메라')
+        pages.add(self.gpio_panel, text='GPIO')
+
+        ttk.Label(camera_page, text="작동 모드", style="Result.TLabel").pack(anchor="w")
+        ttk.Label(camera_page, textvariable=self.preset_text, foreground='#7e22ce').pack(anchor='w')
+        mode_row = ttk.Frame(camera_page)
         mode_row.pack(fill="x", pady=4)
         ttk.Radiobutton(mode_row, text="연속 작동", variable=self.mode, value="continuous",
                         command=self.apply_mode).pack(side="left")
         ttk.Radiobutton(mode_row, text="1회 작동", variable=self.mode, value="once",
                         command=self.apply_mode).pack(side="right")
         self.mode_buttons = mode_row.winfo_children()
-        ttk.Label(right, text="1회: 인증 → 열림 → 닫힘 후 중지").pack(anchor="w", pady=(0, 4))
-        ttk.Label(right, text="카메라 연결", style="Result.TLabel").pack(anchor="w")
-        row = ttk.Frame(right)
+        ttk.Label(camera_page, text="1회: 인증 → 열림 → 닫힘 후 중지").pack(anchor="w", pady=(0, 10))
+        ttk.Label(camera_page, text="카메라 연결", style="Result.TLabel").pack(anchor="w")
+        row = ttk.Frame(camera_page)
         row.pack(fill="x", pady=6)
         ttk.Label(row, text="카메라 번호").pack(side="left")
         self.camera_input = ttk.Spinbox(row, from_=0, to=9, width=5, textvariable=self.camera)
         self.camera_input.pack(side="right")
-        format_row = ttk.Frame(right)
+        format_row = ttk.Frame(camera_page)
         format_row.pack(fill='x', pady=(0, 6))
         ttk.Label(format_row, text='해상도').grid(row=0, column=0, sticky='w')
         ttk.Label(format_row, text='FPS').grid(row=0, column=1, sticky='w', padx=(8, 0))
@@ -421,30 +446,26 @@ class FaceApp:
                                       textvariable=self.camera_fps, values=CAMERA_FPS_CHOICES)
         self.fps_input.grid(row=1, column=1, padx=(8, 0))
         format_row.columnconfigure(0, weight=1)
-        self.manual_button = ttk.Button(right, textvariable=self.manual_text, command=self.press_manual, state="disabled")
-        self.manual_button.pack(fill="x", pady=(0, 8))
-        self.spoof_button = ttk.Button(right, text='위조 방지 테스트', command=self.show_spoof_options)
-        self.spoof_button.pack(fill='x', pady=(0, 6))
-
+        ttk.Separator(camera_page).pack(fill='x', pady=(4, 8))
+        for text in (self.indicators.phase, self.result, self.status, self.power_text):
+            ttk.Label(camera_page, textvariable=text, wraplength=320).pack(anchor='w', pady=(0, 2))
         tabs = ttk.Notebook(right)
         tabs.pack(fill="both", expand=True)
-        auth_tab, enroll_tab, history_tab = (ttk.Frame(tabs, padding=8) for _ in range(3))
+        auth_tab, enroll_tab, manage_tab, history_tab = (ttk.Frame(tabs, padding=8) for _ in range(4))
         self.tabs, self.auth_tab = tabs, auth_tab   # 5단계(출입 처리)는 '인식·기록' 탭에서만
-        self.enroll_tab, self.history_tab = enroll_tab, history_tab
+        self.enroll_tab, self.manage_tab, self.history_tab = enroll_tab, manage_tab, history_tab
         tabs.bind("<<NotebookTabChanged>>", self._tab_changed)
         tabs.add(auth_tab, text="인식·기록")
         tabs.add(enroll_tab, text="사용자 등록")
+        tabs.add(manage_tab, text="등록 관리")
         tabs.add(history_tab, text="수집 기록")
-        ttk.Label(auth_tab, text="정면 본인 확인 후 화살표가 가리키는\n무작위 두 방향을 바라보세요.\n두 사진의 임베딩·Mesh가 등록 정보와\n모두 일치해야 출입·저장합니다.").pack(anchor="w", pady=8)
-        ttk.Label(auth_tab, textvariable=self.saved_text, style="Result.TLabel").pack(anchor="w", pady=8)
-        ttk.Label(auth_tab, textvariable=self.save_policy_text, wraplength=240).pack(anchor="w", pady=4)
-        ttk.Label(auth_tab, textvariable=self.save_activity, wraplength=240).pack(anchor="w", pady=(0, 8))
+        ttk.Label(auth_tab, textvariable=self.saved_text, style="Result.TLabel").pack(anchor="w")
+        ttk.Label(auth_tab, textvariable=self.save_activity, wraplength=280).pack(anchor="w", pady=(2, 8))
         self.diagnostic_button = ttk.Button(auth_tab, textvariable=self.diagnostic_caption,
                                              command=self.toggle_diagnostic_attempt)
         self.diagnostic_button.pack(fill='x')
         ttk.Label(auth_tab, textvariable=self.diagnostic_status, wraplength=250).pack(anchor='w', pady=(2, 0))
-        ttk.Label(auth_tab, text="LED: 흰색 대기 / 노랑 조건 확인\n파랑 저장 / 초록 인증 / 빨강 미등록\n보라 사용자 등록 / 회색 중지\n빨강 깜빡임 수동 개방 버튼 대기", wraplength=240).pack(anchor="w", pady=8)
-        ttk.Label(enroll_tab, text="이름을 지정한 경우에만 등록합니다.").pack(anchor="w")
+        ttk.Label(enroll_tab, text="등록할 이름").pack(anchor="w")
         self.name_input = ttk.Entry(enroll_tab, textvariable=self.name, width=25, font=("맑은 고딕", 11))
         self.name_input.pack(fill="x", pady=5)
         self.register_button = ttk.Button(enroll_tab, text="이름 입력 후 얼굴 등록", command=self.register, state="disabled")
@@ -462,16 +483,20 @@ class FaceApp:
         self.progress = ttk.Progressbar(enroll_tab, maximum=REGISTRATION_SAMPLES)
         self.progress.pack(fill="x", pady=(0, 6))
         ttk.Label(enroll_tab, textvariable=self.manual_feedback, wraplength=260).pack(anchor='w', pady=(0, 4))
-        ttk.Label(enroll_tab, text="정면·위·좌·우 각각 3장, 총 12장\n안내 자세에서 얼굴을 중앙 가이드에 맞추고\nP 키나 촬영 버튼을 한 장씩 눌러주세요.").pack(anchor="w")
+        ttk.Label(enroll_tab, text="정면·위·좌·우에서 각 3장씩 촬영").pack(anchor="w")
+        self.enrollment_grid_button = ttk.Button(enroll_tab, text='등록한 grid / 통합 3D 모델 보기',
+                                                 command=self.show_face_grid)
 
-        ttk.Label(enroll_tab, text="등록된 얼굴", style="Result.TLabel").pack(anchor="w", pady=(8, 4))
-        self.people = tk.Listbox(enroll_tab, height=3, font=("맑은 고딕", 11), exportselection=False)
+        ttk.Label(manage_tab, text="등록된 얼굴", style="Result.TLabel").pack(anchor="w", pady=(0, 4))
+        self.people = tk.Listbox(manage_tab, height=5, font=("맑은 고딕", 11), exportselection=False)
         self.people.pack(fill="x")
-        self.delete_button = ttk.Button(enroll_tab, text="선택한 등록 삭제", command=self.delete_person)
-        self.delete_button.pack(fill="x", pady=(6, 2))
-        self.password_button = ttk.Button(enroll_tab, text="선택한 등록자 비밀번호 설정", command=self.set_person_password)
-        self.password_button.pack(fill="x", pady=(0, 4))
-        self.grid_button = ttk.Button(enroll_tab, text='등록한 grid / 통합 3D 모델 보기', command=self.show_face_grid)
+        manage_row = ttk.Frame(manage_tab)
+        manage_row.pack(fill='x', pady=(6, 0))
+        self.password_button = ttk.Button(manage_row, text="비밀번호 설정", command=self.set_person_password)
+        self.password_button.pack(side='left', fill='x', expand=True)
+        self.delete_button = ttk.Button(manage_row, text="선택한 등록 삭제", command=self.delete_person)
+        self.delete_button.pack(side='left', fill='x', expand=True, padx=(4, 0))
+        self.grid_button = ttk.Button(manage_tab, text='등록한 grid / 통합 3D 모델 보기', command=self.show_face_grid)
         self.grid_button.pack(fill='x', pady=3)
 
         # 정면 통과·비밀번호 기준은 영상 아래에 표시. 이 슬라이더는 방향 사진 비교에만 적용.
@@ -496,21 +521,74 @@ class FaceApp:
         self.crop_preview.pack(pady=8)
 
     def toggle_options(self):
-        if self.options_panel.winfo_manager():
-            self.options_panel.grid_remove()
-            self.options_button.configure(text="옵션")
-            if self.enrollment is None and self.tabs.select() != str(self.auth_tab):
-                self.tabs.select(self.auth_tab)
+        if self.options_window.state() == 'withdrawn':
+            self._refresh_gpio_panel()
+            self.options_window.deiconify()
+            self.options_window.lift()
         else:
-            self.options_panel.grid()
-            self.options_button.configure(text="옵션 닫기")
+            self._hide_options()
+
+    def _hide_options(self):
+        self._stop_gpio_test()
+        if self.spoof_dialog is not None and self.spoof_dialog.window.winfo_exists():
+            self.spoof_dialog.window.withdraw()
+        self.options_window.withdraw()
+        if self.enrollment is None and self.tabs.select() != str(self.auth_tab):
+            self.tabs.select(self.auth_tab)
+
+    def _gpio_busy(self):
+        return (self.worker is not None or self.enrollment is not None or self.password_prompt is not None
+                or self.diagnostic_active or self.door.phase != 'waiting')
+
+    def _refresh_gpio_panel(self):
+        self.gpio_panel.refresh(self.door.gpio_available is True, self.door.gpio_connected is True,
+                                self._gpio_busy(), self.gpio_test_timer is not None,
+                                self.door.gpio_error if isinstance(self.door.gpio_error, str) else None)
+
+    def toggle_gpio(self):
+        if self._gpio_busy() or self.gpio_test_timer is not None:
+            self.gpio_panel.feedback.set('카메라와 GPIO 테스트를 먼저 중지하세요.')
+            return
+        self.door.set_gpio(not self.door.gpio_connected)
+        self._update_led()
+
+    def run_gpio_test(self, caption, rgb):
+        if self._gpio_busy() or self.gpio_test_timer is not None:
+            self.gpio_panel.feedback.set('카메라를 중지한 뒤 출력 테스트를 실행하세요.')
+            return
+        try:
+            if not self.door.start_gpio_test(rgb):
+                return
+        except Exception as exc:
+            self._finish_gpio_test(str(exc))
+            return
+        self.gpio_test_caption = caption
+        self.gpio_test_timer = self.root.after(250 if rgb is None else 1000, self._finish_gpio_test)
+        self._update_led()
+        physical = self.door.gpio_connected is True
+        self.gpio_panel.feedback.set(f'{caption} 출력 확인 중' if physical else
+                                     '화면 LED 테스트 중' if rgb is not None else '부저는 Pi에서 GPIO를 연결하면 울립니다.')
+
+    def _finish_gpio_test(self, error=None):
+        self.gpio_test_timer = self.gpio_test_caption = None
+        try:
+            self.door.finish_gpio_test()
+        except Exception as exc:
+            error = error or str(exc)
+        self._update_led()
+        self.gpio_panel.feedback.set(f'GPIO 테스트 오류 · {error}' if error else '출력 테스트 완료')
+
+    def _stop_gpio_test(self):
+        if self.gpio_test_timer is not None:
+            self.root.after_cancel(self.gpio_test_timer)
+            self._finish_gpio_test()
 
     def show_spoof_options(self):
-        if self.spoof_dialog is not None and self.spoof_dialog.window.winfo_exists():
-            self.spoof_dialog.window.lift()
-            return
-        self.spoof_dialog = SpoofOptions(self.root, self.spoof_settings, self.last_spoof_summary,
-                                         self.apply_spoof_settings)
+        if self.spoof_dialog is None or not self.spoof_dialog.window.winfo_exists():
+            self.spoof_dialog = SpoofOptions(self.options_window, self.spoof_settings,
+                                             self.last_spoof_summary, self.apply_spoof_settings)
+        self.spoof_dialog.window.deiconify()
+        self.spoof_dialog.window.lift()
 
     def apply_spoof_settings(self, settings):
         if self.enrollment is not None or self.diagnostic_active:
@@ -537,7 +615,6 @@ class FaceApp:
             messagebox.showerror("저장 간격", "0.2~60초 사이의 숫자를 입력하세요.")
             return
         self.applied_save_interval = interval
-        self.save_policy_text.set(f"인증 성공 얼굴만 {interval:g}초마다 저장")
         if self.worker and not self.worker.stop_event.is_set():
             self.worker.commands.put(("save_interval", interval))
         self.status.set(f"DB 저장 간격을 {interval:g}초로 적용했습니다.")
@@ -581,16 +658,43 @@ class FaceApp:
             return
         try:
             with Image.open(BytesIO(self.store.observation_crop(int(selected[0])))) as image:
-                image.thumbnail((210, 160))
+                image.thumbnail((180, 115))
                 self.crop_photo = ImageTk.PhotoImage(image.copy())
             self.crop_preview.configure(image=self.crop_photo, text="")
         except (KeyError, OSError) as exc:
             self.status.set(f"Crop 미리보기 오류: {exc}")
 
-    def _placeholder(self, text="카메라 미리보기\n오른쪽의 ‘카메라 시작’을 눌러주세요."):
-        self.canvas.delete("all")
-        self.canvas.create_text(320, 240, text=text, fill="#cbd5e1", font=("맑은 고딕", 15), justify="center", width=580)
+    def _preview_area(self):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        return (width if width > 1 else int(self.canvas.cget('width')),
+                height if height > 1 else int(self.canvas.cget('height')))
+
+    def _placeholder(self, text='카메라 시작을 누르면 영상이 표시됩니다.'):
+        self.placeholder_text = text
         self.photo = None
+        self._resize_placeholder()
+
+    def _resize_placeholder(self, event=None):
+        if self.photo is not None:
+            return
+        width, height = self._preview_area()
+        self.canvas.delete('all')
+        self._draw_face_outline(width/2, height*.42, min(width*.095, height*.23), height*.22, '#476581')
+        self.canvas.create_text(width/2, height*.77, text=self.placeholder_text, fill='#cbd5e1',
+                                font=('맑은 고딕', 13), justify='center', width=max(80, width-48))
+
+    def _show_preview(self, frame, mesh=None):
+        self.canvas.delete('all')
+        canvas_width, canvas_height = self._preview_area()
+        height, width = frame.shape[:2]
+        scale = min(canvas_width/width, canvas_height/height)
+        preview = cv2.resize(frame, (max(1, round(width*scale)), max(1, round(height*scale))))
+        if mesh is not None:
+            draw_mesh_preview(preview, mesh)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)))
+        ox, oy = (canvas_width-preview.shape[1])//2, (canvas_height-preview.shape[0])//2
+        self.canvas.create_image(ox, oy, anchor='nw', image=self.photo)
+        return preview, ox, oy, scale
 
     def _refresh_people(self):
         self.people.delete(0, "end")
@@ -664,6 +768,7 @@ class FaceApp:
                 messagebox.showerror('카메라 설정', '목록에서 해상도와 FPS를 선택하세요.')
                 return
             self.camera_profile = CaptureProfile('standby', size, fps)
+        self._stop_gpio_test()
         self.frames, self.events = Queue(maxsize=1), Queue()
         self.stages = Queue(maxsize=1)
         self.last_frame_at = 0
@@ -742,7 +847,7 @@ class FaceApp:
         self._show_enrollment_state()
 
     def _lock_enrollment_ui(self, locked):
-        for tab in (self.auth_tab, self.history_tab):
+        for tab in (self.auth_tab, self.manage_tab, self.history_tab):
             self.tabs.tab(tab, state='disabled' if locked else 'normal')
         for button in self.mode_buttons:
             button.configure(state='disabled' if locked else 'normal')
@@ -769,6 +874,7 @@ class FaceApp:
         self.cancel_button.configure(state="disabled", text='등록 취소')
         self.retry_button.configure(state='disabled')
         self.manual_capture_button.configure(state='disabled')
+        self.enrollment_grid_button.pack_forget()
         self.manual_feedback.set('가이드에 얼굴을 맞추고 P 키를 눌러주세요.')
         self.name_input.configure(state="normal")
         self.delete_button.configure(state="normal")
@@ -993,15 +1099,7 @@ class FaceApp:
         if gate_status:
             self.status.set(gate_status)
 
-        self.canvas.delete("all")
-        height, width = frame.shape[:2]
-        scale = min(640 / width, 480 / height)
-        preview = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))))
-        if telemetry is not None and telemetry.mesh_landmarks is not None:
-            draw_mesh_preview(preview, telemetry.mesh_landmarks)
-        self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)))
-        offset_x, offset_y = (640 - preview.shape[1]) // 2, (480 - preview.shape[0]) // 2
-        self.canvas.create_image(offset_x, offset_y, anchor="nw", image=self.photo)
+        preview, offset_x, offset_y, scale = self._show_preview(frame, telemetry.mesh_landmarks if telemetry else None)
         labels = []
         display_faces = faces
         if not faces and telemetry is not None:
@@ -1026,7 +1124,7 @@ class FaceApp:
             background = self.canvas.create_rectangle(self.canvas.bbox(text), fill="#141d2d", outline="")
             self.canvas.tag_lower(background, text)
         self.result.set(" / ".join(labels))
-        self._draw_guidance(telemetry)
+        self._draw_guidance(telemetry, preview, offset_x, offset_y)
         if telemetry is not None and telemetry.purpose == 'authenticate':
             self._draw_face_guide(preview, offset_x, offset_y, 'authentication_face_guide')
             if telemetry.pose_hint and not telemetry.authentication_attempted:
@@ -1034,7 +1132,7 @@ class FaceApp:
         front_cut = telemetry.front_threshold if telemetry is not None and telemetry.front_threshold is not None else ACCEPT_THRESHOLD
         password_cut = (telemetry.password_threshold if telemetry is not None and telemetry.password_threshold is not None
                         else ACCEPT_THRESHOLD - PASSWORD_MARGIN)
-        self.canvas.create_text(10, 468, anchor="sw",
+        self.canvas.create_text(offset_x+12, offset_y+preview.shape[0]-8, anchor="sw",
                                 text=f"{fps:.0f} FPS · 정면 통과 {front_cut:.3f} · 비밀번호 {password_cut:.3f}부터",
                                 fill="white", font=("맑은 고딕", 10))
         if saved_count is not None:
@@ -1057,7 +1155,7 @@ class FaceApp:
                                   '진단 · 비밀번호 구간 (창 표시 없음)' if telemetry.password_required else '진단 인증 실패')
             self.status.set(telemetry.status)
         elif attempted and self.enrollment is None and self.worker is not None and not on_auth_tab:
-            self.door_message.set("‘사용자 등록’·‘수집 기록’ 탭에서는 출입 처리(5단계)를 하지 않습니다.")
+            self.door_message.set("출입 처리는 ‘인식·기록’ 탭에서 실행합니다.")
         elif attempted and self.enrollment is None and self.worker is not None and not self.store.people:
             self.door_message.set("등록된 사용자가 없습니다. ‘사용자 등록’ 탭에서 먼저 등록하세요.")
             self._set_purpose(self._purpose())
@@ -1152,27 +1250,35 @@ class FaceApp:
         self.register_button.configure(state="disabled")
         self._update_led()
 
-    def _draw_guidance(self, telemetry):
+    def _draw_guidance(self, telemetry, preview, ox, oy):
         if telemetry is None or not telemetry.direction:
             return
         target = telemetry.direction
-        vectors = {'up': (320, 105, 320, 45),
-                   'left': (350, 70, 290, 70), 'right': (290, 70, 350, 70)}
-        self.canvas.create_rectangle(260, 30, 380, 140, fill='#141d2d', outline='')
+        center, top = ox+preview.shape[1]/2, oy+10
+        vectors = {'up': (0, 49, 0, 15), 'left': (22, 30, -22, 30), 'right': (-22, 30, 22, 30)}
+        self.canvas.create_rectangle(center-58, top, center+58, top+76, fill='#101b29', outline='#38506a')
         if target in vectors:
-            self.canvas.create_line(*vectors[target], fill='#fbbf24', width=6,
-                                    arrow=tk.LAST, arrowshape=(16, 20, 10))
+            x1, y1, x2, y2 = vectors[target]
+            self.canvas.create_line(center+x1, top+y1, center+x2, top+y2, fill='#fbbf24', width=4,
+                                    arrow=tk.LAST, arrowshape=(12, 15, 6))
         else:
-            self.canvas.create_oval(305, 55, 335, 85, outline='#fbbf24', width=4)
-        self.canvas.create_text(320, 120, text=LABELS[target], fill='white', font=('맑은 고딕', 13, 'bold'))
+            self.canvas.create_oval(center-8, top+22, center+8, top+38, outline='#fbbf24', width=3)
+        self.canvas.create_text(center, top+60, text=LABELS[target], fill='white', font=('맑은 고딕', 12, 'bold'))
         self.result.set(telemetry.status)
 
     def _draw_face_guide(self, preview, ox, oy, tag):
         height, width = preview.shape[:2]
         rx, ry = FACE_GUIDE_RADII
-        cx, cy = ox+width/2, oy+height/2
-        self.canvas.create_oval(cx-rx*width, cy-ry*height, cx+rx*width, cy+ry*height,
-                                outline='#54e1d5', width=2, tags=tag)
+        self._draw_face_outline(ox+width/2, oy+height/2, rx*width, ry*height, '#6ff5e8', tag)
+
+    def _draw_face_outline(self, cx, cy, rx, ry, color, tag=None):
+        outline = ((0, -1), (.54, -.96), (.87, -.75), (1, -.39), (.96, -.01),
+                   (.82, .41), (.58, .76), (.28, .97), (0, 1), (-.28, .97), (-.58, .76),
+                   (-.82, .41), (-.96, -.01), (-1, -.39), (-.87, -.75), (-.54, -.96))
+        points = [coord for x, y in outline for coord in (cx+x*rx, cy+y*ry)]
+        self.canvas.create_polygon(points, fill='', outline='#101b29', width=5, smooth=True, splinesteps=12)
+        self.canvas.create_polygon(points, fill='', outline=color, width=2, smooth=True, splinesteps=12,
+                                   tags=(tag,) if tag else ())
 
     def _draw_pose_hint(self, hint, preview, ox, oy):
         text = POSE_HINT_TEXT.get(hint)
@@ -1209,30 +1315,22 @@ class FaceApp:
             self._refresh_people()
             self.retry_button.configure(state='disabled')
             self.cancel_button.configure(text='등록 완료 · 나가기')
-            self.grid_button.configure(state='normal')
+            self.enrollment_grid_button.pack(fill='x', pady=(6, 0))
             self.status.set(f'‘{telemetry.enrollment_completed}’ 등록 완료 · 4방향 grid·통합 3D 모델·임베딩 저장')
             self._ask_new_password(telemetry.enrollment_completed)   # 이어서 이 등록자의 비밀번호 4자리 설정
         self.manual_capture_button.configure(state='normal' if telemetry.direction and not self.enrollment.error
                                              and not self.enrollment.completed else 'disabled')
         # Registration never renders authentication names, scores or stage 1-5 results.
-        self.canvas.delete('all')
-        height, width = frame.shape[:2]
-        scale = min(640 / width, 480 / height)
-        preview = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))))
-        if telemetry.mesh_landmarks is not None:
-            draw_mesh_preview(preview, telemetry.mesh_landmarks)
-        self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)))
-        ox, oy = (640-preview.shape[1])//2, (480-preview.shape[0])//2
-        self.canvas.create_image(ox, oy, anchor='nw', image=self.photo)
+        preview, ox, oy, scale = self._show_preview(frame, telemetry.mesh_landmarks)
         for x, y, w, h in telemetry.detection_boxes or []:
             self.canvas.create_rectangle(x*scale+ox, y*scale+oy, (x+w)*scale+ox,
                                          (y+h)*scale+oy, outline='#c084fc', width=3)
         self.result.set('등록 완료' if self.enrollment.completed else
                         '등록 촬영 중단 · 다시 촬영 대기' if self.enrollment.error else telemetry.status)
         if not self.enrollment.error and not self.enrollment.completed:
-            self._draw_guidance(telemetry)
+            self._draw_guidance(telemetry, preview, ox, oy)
             self._draw_face_guide(preview, ox, oy, 'enrollment_face_guide')
-        self.canvas.create_text(10, 468, anchor='sw',
+        self.canvas.create_text(ox+12, oy+preview.shape[0]-8, anchor='sw',
             text=f'얼굴등록 · {resolution_label(telemetry.processing_size)} · {telemetry.enrollment_count}/{REGISTRATION_SAMPLES}장 · {fps:.0f} FPS',
             fill='white', font=('맑은 고딕', 10))
         self._update_led()
@@ -1298,7 +1396,10 @@ class FaceApp:
             self.register_button.configure(state="disabled")
 
     def _update_led(self):
-        if self.enrollment is not None:
+        self.indicators.led_source = 'GPIO LED' if self.door.gpio_connected is True else '화면 LED'
+        if self.gpio_test_timer is not None:
+            self.indicators.set_led('off', f'{self.gpio_test_caption} 테스트')
+        elif self.enrollment is not None:
             text = ('얼굴등록 완료 · 나가기 대기' if self.enrollment.completed else
                     '얼굴등록 중단 · 다시 촬영 대기' if self.enrollment.error else
                     f'얼굴등록 {len(self.enrollment.samples)}/{REGISTRATION_SAMPLES}')
@@ -1325,6 +1426,22 @@ class FaceApp:
             self.indicators.set_led("yellow", "1단계 · 대기 조건 확인", blink=True)
         else:
             self.indicators.set_led("white", "1단계 · 카메라 준비 / 얼굴 대기", blink=True)
+        if self.gpio_test_timer is None:
+            color, blink = self.indicators.color, self.indicators.blink
+            if self.auth_diagnostics is not None:
+                color, blink = 'off', False
+            elif color == 'green':
+                color = 'yellow'  # The result worker alone grants a green opening indication.
+            try:
+                self.door.show_status_led(GPIO_COLORS[color], blink)
+            except Exception as exc:
+                self.status.set(f'GPIO LED 출력 오류 · {exc}')
+        try:
+            self.indicators.set_output(self.door.output_color())
+        except Exception as exc:
+            self.status.set(f'GPIO LED 읽기 오류 · {exc}')
+            self.indicators.set_output(GPIO_COLORS['off'])
+        self._refresh_gpio_panel()
 
     def _poll(self):
         if self.closing:
@@ -1436,6 +1553,7 @@ class FaceApp:
 
     def close(self):
         self.closing = True
+        self._stop_gpio_test()
         if self.password_prompt is not None:   # 입력 중 종료: 결과 처리 없이 창만 닫음(문은 열리지 않음)
             prompt, self.password_prompt = self.password_prompt, None
             if prompt.dialog is not None:
@@ -1458,8 +1576,10 @@ class FaceApp:
             if self.door.processing:
                 self.root.after(50, self._wait_for_close)
                 return
-            self.door.close()
-            self.root.destroy()
+            try:
+                self.door.close()
+            finally:
+                self.root.destroy()
 
 
 def main():

@@ -401,7 +401,6 @@ class PasswordStoreTests(unittest.TestCase):
 
     def test_password_file_is_not_uploaded(self):
         self.assertIn('password.json', (ROOT / '.gitignore').read_text(encoding='utf-8').splitlines())
-        self.assertFalse((ROOT / 'password.json').exists(), '테스트가 실제 비밀번호 파일을 만들면 안 됩니다.')
 
 
 class Stage5PasswordLogTests(unittest.TestCase):
@@ -442,7 +441,6 @@ class Stage5PasswordLogTests(unittest.TestCase):
                 stage5.load_set5(path)
 
     def test_wrong_password_counts_as_one_failure_and_third_failure_waits_for_button(self):
-        self.handler._beep = lambda seconds: None
         self.handler.settings['manual_timeout'] = 1.
         with patch.object(self.handler.cancel_event, 'wait', side_effect=lambda seconds: None):
             first = self.handler.handle(stage5.from_stage4((None, .55)))

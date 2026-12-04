@@ -353,10 +353,11 @@ class CameraRuntimeTests(unittest.TestCase):
             settings = dict(stage5.SET5, log_path=Path(directory) / 'test.csv',
                             enable_voice=False, manual_timeout=60)
             button = Mock()
-            handler = stage5.ResultHandler(button=button, settings=settings)
             entered = threading.Event()
+            buzzer = Mock()
+            buzzer.on.side_effect = entered.set
+            handler = stage5.ResultHandler(buzzer=buzzer, button=button, settings=settings)
             outcomes = []
-            handler._beep = lambda seconds: entered.set()
             thread = threading.Thread(target=lambda: outcomes.append(handler._manual()))
             thread.start()
             try:
@@ -365,6 +366,7 @@ class CameraRuntimeTests(unittest.TestCase):
                 thread.join(1)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(outcomes, [stage5.Action.LOCKED])
+                buzzer.off.assert_called_once()
                 self.assertIsNone(button.when_pressed)
                 self.assertNotIn('MANUAL_OPEN', settings['log_path'].read_text(encoding='utf-8-sig'))
             finally:
@@ -386,6 +388,55 @@ class CameraRuntimeTests(unittest.TestCase):
         cycle.button.press.assert_not_called()
         cycle.resume()
         self.assertTrue(cycle.reset())
+
+
+class BuzzerPatternTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.buzzer = Mock()
+        self.button = Mock()
+        settings = dict(stage5.SET5, log_path=Path(directory.name) / 'test.csv', enable_voice=False)
+        self.handler = stage5.ResultHandler(buzzer=self.buzzer, button=self.button, settings=settings)
+        self.addCleanup(self.handler.close)
+
+    def measure(self, name, score, press_during_alarm=False):
+        seconds = 0.
+        transitions = []
+
+        def wait(delay):
+            nonlocal seconds
+            seconds += delay
+            return False
+
+        def on():
+            transitions.append(('on', round(seconds, 3)))
+            if press_during_alarm and self.button.when_pressed is not None:
+                self.button.when_pressed()
+
+        self.buzzer.on.side_effect = on
+        self.buzzer.off.side_effect = lambda: transitions.append(('off', round(seconds, 3)))
+        with patch.object(stage5.time, 'monotonic', side_effect=lambda: seconds), \
+                patch.object(self.handler.cancel_event, 'wait', side_effect=wait):
+            action = self.handler.handle(stage5.from_stage4((name, score)))
+        return action, transitions
+
+    def test_opening_has_two_short_pulses(self):
+        self.assertEqual(self.measure('owner', .9),
+                         (stage5.Action.OPENED, [('on', 0), ('off', .1), ('on', .2), ('off', .3)]))
+
+    def test_unknown_face_and_failures_each_have_three_long_pulses(self):
+        failure = [('on', 0), ('off', .5), ('on', .6), ('off', 1.1), ('on', 1.2), ('off', 1.7)]
+        for score in (None, .2):
+            self.assertEqual(self.measure(None, score), (stage5.Action.RETRY, failure))
+        self.assertEqual(self.measure(None, .2), (stage5.Action.LOCKED, failure))
+
+    def test_manual_open_after_failure_keeps_both_pulse_patterns_distinct(self):
+        self.handler.fail_count = self.handler.settings['max_retries'] - 1
+        action, transitions = self.measure(None, .2, press_during_alarm=True)
+        self.assertEqual(action, stage5.Action.MANUAL_OPEN)
+        self.assertEqual(transitions, [('on', 0), ('off', .5), ('on', .6), ('off', 1.1), ('on', 1.2),
+                                       ('off', 1.7), ('on', 1.8), ('off', 1.9), ('on', 2), ('off', 2.1)])
 
 
 class GuiSessionTests(unittest.TestCase):
@@ -424,6 +475,23 @@ class GuiSessionTests(unittest.TestCase):
         self.ui._poll_once()
         self.assertTrue(self.ui.resolution_input.instate(['readonly', '!disabled']))
         self.assertTrue(self.ui.fps_input.instate(['readonly', '!disabled']))
+
+    def test_gpio_output_testing_is_idle_only_and_stops_with_options_window(self):
+        self.door.start_gpio_test.return_value = True
+        self.door.output_color.return_value = (1, 0, 0)
+        self.ui.run_gpio_test('R', (1, 0, 0))
+        self.door.start_gpio_test.assert_not_called()
+        self.ui.worker = None
+        self.ui.toggle_options()
+        self.ui.run_gpio_test('R', (1, 0, 0))
+        self.door.start_gpio_test.assert_called_once_with((1, 0, 0))
+        self.assertIsNotNone(self.ui.gpio_test_timer)
+        from status_panel import COLORS
+        self.assertEqual(self.ui.indicators.led.itemcget(self.ui.indicators.bulb, 'fill'), COLORS['red'])
+        self.ui._hide_options()
+        self.assertIsNone(self.ui.gpio_test_timer)
+        self.door.finish_gpio_test.assert_called_once()
+        self.door.start.assert_not_called()
 
     def test_tab_switch_invalidates_old_packets_and_resets_challenge(self):
         old = self.ui.session_id
@@ -483,12 +551,22 @@ class GuiSessionTests(unittest.TestCase):
         for telemetry in (result(power_mode='standby'), result(direction='up'),
                           result(authentication_attempted=True, diagnostic_only=True, spoof_summary=report)):
             self.ui._handle_frame(frame, [], 1., 30., 'test', False, 0, telemetry)
-            x1, y1, x2, y2 = self.ui.canvas.coords('authentication_face_guide')
-            self.assertEqual(((x1+x2)/2, (y1+y2)/2), (320, 240))
+            self._assert_centered_face_outline('authentication_face_guide')
         self.door.start.assert_not_called()
         self.ui.show_spoof_options()
         self.assertIn('기존 통과 / 적용 거절', self.ui.spoof_dialog.result.get())
         self.assertIn('판정 불가', self.ui.spoof_dialog.result.get())
+
+    def test_spoof_options_button_stays_outside_option_tabs(self):
+        button = self.ui.spoof_button
+        self.assertIs(button.master.master, self.ui.options_window)
+        self.ui.gpio_panel.master.select(self.ui.gpio_panel)
+        button.invoke()
+        window = self.ui.spoof_dialog.window
+        self.assertTrue(window.winfo_exists())
+        self.assertEqual(str(window.transient()), str(self.ui.options_window))
+        self.ui._hide_options()
+        self.assertEqual(window.state(), 'withdrawn')
 
     def test_spoof_options_apply_modes_and_team_label_to_next_attempt(self):
         self.ui.show_spoof_options()
@@ -592,10 +670,17 @@ class GuiSessionTests(unittest.TestCase):
             texts = [self.ui.canvas.itemcget(item, 'text') for item in self.ui.canvas.find_all()
                      if self.ui.canvas.type(item) == 'text']
             self.assertTrue(any(f'{count}/12장' in text for text in texts))
-            x1, y1, x2, y2 = self.ui.canvas.coords('enrollment_face_guide')
-            self.assertEqual(((x1+x2)/2, (y1+y2)/2), (320, 240))
+            self._assert_centered_face_outline('enrollment_face_guide')
         self.door.start.assert_not_called()
         self.assertEqual(self.ui.progress['maximum'], 12)
+
+    def _assert_centered_face_outline(self, tag):
+        self.assertEqual(self.ui.canvas.type(tag), 'polygon')
+        points = self.ui.canvas.coords(tag)
+        self.assertGreater(len(points), 16)
+        for axis, size in enumerate(self.ui._preview_area()):
+            coordinates = points[axis::2]
+            self.assertLessEqual(abs((min(coordinates)+max(coordinates))/2-size/2), .5)
 
     def test_explicit_registration_cancel_unlocks_ui_and_notifies_worker(self):
         self._start_registration()
@@ -647,11 +732,14 @@ class GuiSessionTests(unittest.TestCase):
         self.assertTrue(self.ui.worker.commands.empty())
         self.assertIn('나가기', self.ui.cancel_button.cget('text'))
         self.assertEqual(self.ui.tabs.tab(self.ui.auth_tab, 'state'), 'disabled')
+        self.assertEqual(self.ui.tabs.tab(self.ui.manage_tab, 'state'), 'disabled')
+        self.assertEqual(self.ui.enrollment_grid_button.winfo_manager(), 'pack')
         self.assertEqual(self.ui.progress['value'], 12)
         self.door.start.assert_not_called()
         self.door.advance.assert_not_called()
         self.ui.cancel_enrollment()
         self.assertIsNone(self.ui.enrollment)
+        self.assertEqual(self.ui.enrollment_grid_button.winfo_manager(), '')
         self.door.resume.assert_called_once()
 
     def test_delayed_authentication_result_cannot_escape_registration_even_in_same_epoch(self):
@@ -711,7 +799,8 @@ class GuiSessionTests(unittest.TestCase):
         self.ui._refresh_people()
         self.ui.people.selection_set(0)
         self.ui.show_face_grid()
-        windows = [child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel)]
+        windows = [child for child in self.root.winfo_children()
+                   if isinstance(child, tk.Toplevel) and child is not self.ui.options_window]
         self.assertEqual(len(windows), 1)
         self.addCleanup(windows[0].destroy)
         self.assertIn('통합 3D', windows[0].title())

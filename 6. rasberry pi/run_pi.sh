@@ -20,6 +20,24 @@ case "$MODE" in
     auto|gui|run|enroll|users|delete|check|test) ;;
     *) usage >&2; exit 2 ;;
 esac
+case "$MODE" in
+    auto|gui|run|enroll|users|delete)
+        FINAL_DIR="$SCRIPT_DIR/../5-result"
+        if [[ ! -f "$FINAL_DIR/run_pi.sh" ]]; then
+            echo '최종 앱은 저장소의 5-result 폴더에 있습니다. 저장소 전체를 받은 뒤 다시 실행하세요.' >&2
+            exit 2
+        fi
+        if [[ -n "${FACE_ACCESS_VENV:-}" ]]; then
+            case "$FACE_ACCESS_VENV" in
+                /*|[a-zA-Z]:/*) ;;
+                *) export FACE_ACCESS_VENV="$SCRIPT_DIR/$FACE_ACCESS_VENV" ;;
+            esac
+        elif [[ ! -x "$FINAL_DIR/.venv-pi313/bin/python" && -x "$PYTHON" ]]; then
+            export FACE_ACCESS_VENV="$VENV_DIR"
+        fi
+        exec bash "$FINAL_DIR/run_pi.sh" "$MODE" "$@"
+        ;;
+esac
 if [[ ! -x "$PYTHON" ]]; then
     echo 'Pi용 설치를 먼저 실행하세요: bash setup_pi.sh' >&2
     exit 2
@@ -27,17 +45,7 @@ fi
 "$PYTHON" check_pi.py --platform-only
 export PYTHONUNBUFFERED=1
 export PYTHONUTF8=1
-if [[ "$MODE" == auto ]]; then
-    if [[ -n "${DISPLAY:-}" ]]; then MODE=gui; else MODE=run; fi
-fi
 case "$MODE" in
-    gui)
-        if [[ -z "${DISPLAY:-}" ]]; then
-            echo '화면 연결이 없습니다. bash run_pi.sh run을 사용하세요.' >&2
-            exit 2
-        fi
-        exec "$PYTHON" app.py "$@" ;;
-    run|enroll|users|delete) exec "$PYTHON" integrate.py "$MODE" "$@" ;;
     check) exec "$PYTHON" check_pi.py "$@" ;;
     test) exec "$PYTHON" -m unittest discover -s tests -v "$@" ;;
 esac

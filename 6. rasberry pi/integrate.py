@@ -1,5 +1,10 @@
 """Pi 콘솔용 얼굴 등록·인증. bash run_pi.sh에서 실행합니다."""
 
+if __name__ == '__main__':
+    from launch_final import launch_final
+
+    raise SystemExit(launch_final('integrate.py'))
+
 from pathlib import Path
 from contextlib import ExitStack
 import argparse
@@ -414,7 +419,3 @@ def main(argv=None):
     except (RuntimeError, ValueError, OSError) as exc:
         print(f'안내: {exc}', file=sys.stderr)
         return 1
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

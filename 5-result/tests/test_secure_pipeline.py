@@ -261,6 +261,56 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.store.count_observations(), 2)
         self.assertFalse(self.tick().authentication_attempted)
 
+    def test_next_authentication_recovers_when_only_the_smaller_detector_sees_the_face(self):
+        first = self.complete()
+        self.assertEqual(first.authenticated_name, 'owner')
+        self.pipeline.set_purpose('authenticate', session_id=1)
+        self.pipeline.auth_trace = Mock()
+        row = np.array([detection()])
+        self.engine.detect.side_effect = lambda frame, size: row if size == (320, 180) else []
+        self.assertEqual(self.tick().power_mode, 'standby')
+        self.assertEqual(self.tick().direction, 'left')
+        second = self.complete()
+        self.assertEqual(second.session_id, 1)
+        self.assertTrue(second.liveness_passed)
+        self.assertEqual(second.authenticated_name, 'owner')
+        self.assertEqual(self.store.count_observations(), 4)
+        self.pipeline.auth_trace.assert_any_call('active_detection_retry', active_count=0, retry_count=1,
+                                                 active_size=(640, 480), retry_size=(320, 180))
+
+    def test_brief_face_loss_at_active_entry_can_recover_without_repeating_standby(self):
+        self.pipeline.reset_standby()
+        self.tick()
+        self.engine.detect.return_value = []
+        self.assertFalse(self.tick().authentication_attempted)
+        self.assertEqual(self.pipeline.mode, 'active')
+        self.engine.analyze.assert_not_called()
+        self.engine.detect.return_value = np.array([detection()])
+        self.assertEqual(self.tick().direction, 'left')
+
+    def test_persistent_missing_face_returns_to_standby_after_the_recheck_window(self):
+        self.pipeline.reset_standby()
+        self.tick()
+        self.engine.detect.return_value = []
+        self.tick()
+        interrupted = self.tick(advance=self.pipeline.settings.max_gap + .01)
+        self.assertIn('얼굴 재검출 실패', interrupted.status)
+        self.assertEqual(self.pipeline.mode, 'standby')
+        self.assertEqual(self.store.calibration.recent_attempts(1)[0]['outcome'], 'interrupted')
+        self.engine.analyze.assert_not_called()
+
+    def test_multiple_active_faces_never_use_the_smaller_detector_to_select_one(self):
+        self.pipeline.reset_standby()
+        self.tick()
+        self.engine.detect.reset_mock()
+        self.engine.detect.side_effect = lambda frame, size: np.array([detection()] * (1 if size == (320, 180) else 2))
+        rejected = self.tick()
+        self.assertFalse(rejected.authentication_attempted)
+        self.assertEqual(rejected.detected_count, 2)
+        self.assertEqual(self.pipeline.mode, 'standby')
+        self.engine.detect.assert_called_once_with(self.frame, size=(640, 480))
+        self.engine.analyze.assert_not_called()
+
     def test_enroll_captures_exactly_three_per_direction_before_commit(self):
         self.begin_enrollment()
         self.tick()

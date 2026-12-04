@@ -5,6 +5,11 @@ Enrollment and authentication have separate processors owned by CameraSession.
 Stage5Cycle accepts authentication results only and is suspended during enrollment.
 """
 
+if __name__ == '__main__':
+    from launch_final import launch_final
+
+    raise SystemExit(launch_final('app.py'))
+
 import argparse
 from io import BytesIO
 from contextlib import ExitStack
@@ -1301,7 +1306,3 @@ def main():
         return 1
     root.mainloop()
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

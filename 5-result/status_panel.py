@@ -6,21 +6,26 @@ from tkinter import ttk
 
 COLORS = {"off": "#64748b", "white": "#ffffff", "yellow": "#facc15",
           "blue": "#38bdf8", "green": "#4ade80", "red": "#fb7185", "purple": "#c084fc"}
+GPIO_COLORS = {"off": (0, 0, 0), "white": (1, 1, 1), "yellow": (1, 1, 0), "blue": (0, 0, 1),
+               "green": (0, 1, 0), "red": (1, 0, 0), "purple": (1, 0, 1)}
 
 
 class StatusPanel(ttk.Frame):
-    def __init__(self, parent):
+    def __init__(self, parent, led_parent=None):
         super().__init__(parent)
         self.color, self.blink = "off", False
-        top = ttk.Frame(self)
-        top.pack(fill="x")
-        self.led = tk.Canvas(top, width=36, height=36, bg="#f4f6fa", highlightthickness=0)
+        top = ttk.Frame(self if led_parent is None else led_parent)
+        if led_parent is None:
+            top.pack(fill="x")
+        else:
+            top.pack(side='left', padx=(0, 6))
+        self.led = tk.Canvas(top, width=28, height=28, bg="#f1f5f9", highlightthickness=0)
         self.led.pack(side="left")
-        self.bulb = self.led.create_oval(6, 6, 30, 30, fill=COLORS["off"], outline="#334155", width=2)
-        self.led_text = tk.StringVar(value="임시 LED · 카메라 꺼짐")
+        self.bulb = self.led.create_oval(6, 6, 22, 22, fill=COLORS["off"], outline="#334155", width=2)
+        self.led_text = tk.StringVar(value="화면 LED · 카메라 꺼짐")
+        self.led_source = '화면 LED'
         ttk.Label(top, textvariable=self.led_text, font=("맑은 고딕", 11, "bold")).pack(side="left", padx=6)
         self.phase = tk.StringVar(value="현재 단계: 카메라 시작 대기")
-        ttk.Label(self, textvariable=self.phase).pack(anchor="w", pady=(0, 4))
         row = ttk.Frame(self)
         row.pack(fill="x")
         self.details, self.stage_labels = [], []
@@ -46,8 +51,14 @@ class StatusPanel(ttk.Frame):
 
     def set_led(self, color, text, blink=False):
         self.color, self.blink = color, blink
-        self.led_text.set(f"임시 LED · {text}")
-        self.tick()
+        self.led_text.set(f'{self.led_source} · {text}')
+
+    def set_output(self, rgb):
+        if isinstance(rgb, tuple):
+            actual = next((color for color, value in GPIO_COLORS.items() if rgb == value), 'off')
+            self.led.itemconfigure(self.bulb, fill=COLORS[actual] if actual != 'off' else '#334155')
+        else:
+            self.tick()
 
     def set_stage(self, stage, detail, color="off"):
         if self.enrollment_active:

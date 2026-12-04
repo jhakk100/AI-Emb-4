@@ -181,6 +181,7 @@ class FacePipeline(PhotoCapture):
         self.front_score = None
         self.terminal = False
         self.active_started = None
+        self.active_missing_since = None
         self.pose_origin = None
         self.mesh_pose_guide = None
         self.manual_names = None
@@ -595,15 +596,32 @@ class FacePipeline(PhotoCapture):
                 self.watcher = FaceWatcher(replace(self.gate_settings, hold_seconds=0))
                 reason = '촬영 준비 완료 · 얼굴 확인 시작'
             return self._result(profile, self.standby_detections, reason)
-        detection_size = ACTIVE_PROFILE.size
-        detections = self.engine.detect(frame, size=detection_size)
-        if len(detections) != 1:
+        detections = self.engine.detect(frame, size=ACTIVE_PROFILE.size)
+        active_count = len(detections)
+        if active_count == 0 and self.purpose == 'authenticate':
+            # YuNet can miss at one scale. Recheck the same fresh frame at the
+            # standby scale, then use the original frame for all photo checks.
+            detections = self.engine.detect(frame, size=DETECT_SIZE)
+            self._trace('active_detection_retry', active_count=active_count, retry_count=len(detections),
+                        active_size=ACTIVE_PROFILE.size, retry_size=DETECT_SIZE)
+        elif active_count > 1:
+            self._trace('active_multiple_faces', active_count=active_count, active_size=ACTIVE_PROFILE.size)
+        count = len(detections)
+        if count != 1:
+            reason = '여러 얼굴 검출' if count > 1 else '얼굴 재검출 실패'
             if self.challenge:
-                return self._failure(profile, detections, '얼굴 소실 또는 여러 얼굴 · 다시 시작하세요')
+                return self._failure(profile, detections, f'{reason} · 다시 시작하세요')
+            if count == 0 and self.purpose == 'authenticate':
+                if self.active_missing_since is None:
+                    self.active_missing_since = now
+                if now-self.active_missing_since < self.settings.max_gap:
+                    return self._result(profile, detections, '2단계 · 얼굴 재검출 중')
             if self.auth_attempt is not None and not self.auth_attempt.diagnostic:
-                self.finish_auth_attempt('interrupted', '얼굴 소실 또는 여러 얼굴')
+                self.finish_auth_attempt('interrupted', reason)
             self.reset_standby()
-            return self._result(profile, detections, '얼굴은 한 명만 보여주세요')
+            guidance = '얼굴은 한 명만 보여주세요' if count > 1 else '얼굴을 중앙 가이드에 맞춰 주세요'
+            return self._result(profile, detections, f'{reason} · {guidance}')
+        self.active_missing_since = None
         try:
             if self.active_started is None:
                 self.active_started = now
