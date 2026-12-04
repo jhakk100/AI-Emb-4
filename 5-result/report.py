@@ -177,7 +177,7 @@ def error_section(records, accept, floor):
     lines += [f'- 본인 비교 {len(genuine)}건, 타인 비교 {len(impostor)}건'
               + (f' (이전 등록 구성의 확인 기록 {older}건은 제외)' if older else ''), '']
     rows = []
-    for threshold in THRESHOLDS:
+    for threshold in sorted({*THRESHOLDS, accept, floor}):   # 현재 설정한 두 기준은 항상 표에 넣음
         far = sum(score >= threshold for score in impostor)
         frr = sum(score < threshold for score in genuine)
         mark = ' ← 통과 기준' if abs(threshold-accept) < 1e-9 else ' ← 비밀번호 기준' if abs(threshold-floor) < 1e-9 else ''

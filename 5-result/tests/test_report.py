@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -82,6 +83,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn('| 평가용 · 타인 확인 | 실제 인물을 미등록 타인으로 표시한 시도 | 3건 |', text)
         self.assertIn('| 평가용 · 미확인 | 아직 실제 인물을 표시하지 않은 시도 | 2건 |', text)
         self.assertIn('교차점', text)
+
+    def test_changed_front_settings_appear_in_the_table(self):
+        import pipeline
+        self.labelled()
+        with patch.object(pipeline, 'ACCEPT_THRESHOLD', .75), patch.object(pipeline, 'PASSWORD_MARGIN', .22):
+            text = report.build_report(self.db, self.logs)
+        self.assertIn('| 0.75 ← 통과 기준 | 0.0% (0/3) | 75.0% (3/4) |', text)
+        self.assertIn('| 0.53 ← 비밀번호 기준 | 33.3% (1/3) | 25.0% (1/4) |', text)
+        self.assertIn('현재 설정(통과 0.75 / 비밀번호 0.53)', text)
+        self.assertIn('| 본인 | 25.0% (1/4) | 50.0% (2/4) | 25.0% (1/4) |', text)
 
     def test_reenrollment_keeps_only_the_current_gallery_scores(self):
         self.labelled()

@@ -32,7 +32,9 @@ from liveness import Pose
 from minifasnet import MODELS
 import password_store
 from password_store import PasswordError, save_password, verify_password
-from pipeline import ACCEPT_THRESHOLD, PASSWORD_MARGIN, PASSWORD_REASON, FacePipeline, FrameResult
+import pipeline as pipeline_module
+from pipeline import (ACCEPT_THRESHOLD, PASSWORD_MARGIN, PASSWORD_REASON, FacePipeline, FrameResult,
+                      load_front_thresholds)
 from standby import FaceWatcher, GateSettings
 from stage5_cycle import stage5
 from test_pose_defaults import CalibratedGridFlowTests
@@ -88,6 +90,47 @@ class FrontScoreZoneTests(unittest.TestCase):
         self.assertEqual(ACCEPT_THRESHOLD, .60)
         self.assertEqual(round(ACCEPT_THRESHOLD-PASSWORD_MARGIN, 6), .50)
         self.assertEqual(DEFAULT_THRESHOLD, .45)
+
+    def test_settings_file_holds_the_defaults_and_rejects_bad_values(self):
+        shipped = json.loads((ROOT / 'stages' / 'front_threshold.json').read_text(encoding='utf-8'))
+        self.assertEqual(shipped, {'accept_threshold': .60, 'password_margin': .10})
+        self.assertEqual(load_front_thresholds(), (.60, .10))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'front_threshold.json'
+            self.assertEqual(load_front_thresholds(path), (.60, .10))   # 파일이 없으면 기본값
+            path.write_text('{"accept_threshold": 0.9, "password_margin": 0.2}', encoding='utf-8')
+            self.assertEqual(load_front_thresholds(path), (.9, .2))
+            path.write_text('{"accept_threshold": 1, "password_margin": 0}', encoding='utf-8')
+            self.assertEqual(load_front_thresholds(path), (1., 0.))
+            for bad in ('', '[]', '{}', '{"accept_threshold": 0.6}', '{"accept_threshold": "0.6", "password_margin": 0.1}',
+                        '{"accept_threshold": 0, "password_margin": 0}', '{"accept_threshold": 1.2, "password_margin": 0.1}',
+                        '{"accept_threshold": 0.6, "password_margin": -0.1}', '{"accept_threshold": 0.6, "password_margin": 0.7}',
+                        '{"accept_threshold": true, "password_margin": 0.1}', '{"accept_threshold": NaN, "password_margin": 0.1}'):
+                with self.subTest(text=bad):
+                    path.write_text(bad, encoding='utf-8')
+                    with self.assertRaises(RuntimeError):
+                        load_front_thresholds(path)
+
+    def test_changed_settings_move_the_three_zones(self):
+        with patch.object(pipeline_module, 'ACCEPT_THRESHOLD', .90), patch.object(pipeline_module, 'PASSWORD_MARGIN', .20):
+            for score, expected in ((.95, 'accepted'), (.75, 'password'), (.65, 'rejected')):
+                with self.subTest(score=score):
+                    _, result = self.attempt(score)
+                    actual = ('accepted' if result.authenticated_name else
+                              'password' if result.password_required else 'rejected')
+                    self.assertEqual(actual, expected, result.status)
+                    self.assertAlmostEqual(result.front_threshold, .90)
+                    self.assertAlmostEqual(result.password_threshold, .70)
+            row = self.store.calibration.recent_attempts()[0]
+            self.assertAlmostEqual(row['threshold'], .90)
+
+    def test_zero_margin_turns_the_password_step_off(self):
+        with patch.object(pipeline_module, 'PASSWORD_MARGIN', 0.):
+            _, result = self.attempt(.61)
+            self.assertEqual(result.authenticated_name, 'owner')
+            _, result = self.attempt(.59)
+            self.assertFalse(result.password_required)
+            self.assertIsNone(result.authenticated_name)
 
     def test_score_at_or_above_accept_opens_without_password(self):
         pipeline, result = self.attempt(.65)

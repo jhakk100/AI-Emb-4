@@ -1,7 +1,9 @@
 """Authentication, preview and departure only. Enrollment has its own processor."""
 
 from dataclasses import dataclass, replace
+import json
 import math
+from pathlib import Path
 from time import monotonic, perf_counter
 
 import cv2
@@ -19,9 +21,34 @@ from photo_capture import PhotoCapture
 from pose_defaults import DefaultPoseGuide, load_default_preset
 
 # 정면 유사도 기준. face_core.DEFAULT_THRESHOLD(0.45)는 방향 사진 비교용이라 그대로 둔다.
-ACCEPT_THRESHOLD = 0.60   # 이 값 이상이면 얼굴만으로 통과
-PASSWORD_MARGIN = 0.10    # 통과 기준보다 이만큼 낮은 구간(기본 0.50~0.60)은 비밀번호 2차 인증
+# 값은 front_threshold.json에서 바꾼다(프로그램을 다시 시작해야 적용). 파일이 없으면 아래 기본값.
+FRONT_THRESHOLD_PATH = Path(__file__).with_name('front_threshold.json')
+DEFAULT_ACCEPT_THRESHOLD = 0.60   # 이 값 이상이면 얼굴만으로 통과
+DEFAULT_PASSWORD_MARGIN = 0.10    # 통과 기준보다 이만큼 낮은 구간(기본 0.50~0.60)은 비밀번호 2차 인증
 PASSWORD_REASON = 'password_required'
+
+
+def load_front_thresholds(path=FRONT_THRESHOLD_PATH):
+    """(통과 기준, 비밀번호 구간 폭). 값이 잘못되면 기본값으로 넘어가지 않고 오류를 낸다."""
+    path = Path(path)
+    if not path.exists():
+        return DEFAULT_ACCEPT_THRESHOLD, DEFAULT_PASSWORD_MARGIN
+    try:
+        data = json.loads(path.read_text(encoding='utf-8-sig'))
+        accept, margin = data['accept_threshold'], data['password_margin']
+        for value in (accept, margin):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError('숫자가 아닙니다')
+        if not 0 < accept <= 1:
+            raise ValueError('accept_threshold는 0보다 크고 1 이하여야 합니다')
+        if not 0 <= margin <= accept:
+            raise ValueError('password_margin은 0 이상 accept_threshold 이하여야 합니다')
+        return float(accept), float(margin)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f'정면 기준 설정을 읽을 수 없습니다: {path} ({exc})') from exc
+
+
+ACCEPT_THRESHOLD, PASSWORD_MARGIN = load_front_thresholds()
 
 
 @dataclass
@@ -185,7 +212,7 @@ class FacePipeline(PhotoCapture):
 
     @property
     def front_threshold(self):
-        """얼굴만으로 통과하는 정면 기준. 교차점(EER) 자동 적용 중이면 그 값, 아니면 0.60 고정."""
+        """얼굴만으로 통과하는 정면 기준. 교차점(EER) 자동 적용 중이면 그 값, 아니면 설정값(기본 0.60)."""
         attempt = self.auth_attempt
         if attempt is not None and attempt.threshold_source == 'eer':
             return attempt.threshold
@@ -198,7 +225,7 @@ class FacePipeline(PhotoCapture):
 
     def begin_auth_attempt(self, diagnostic=False):
         if self.purpose == 'authenticate' and self.auth_attempt is None:
-            # 기록에 남는 기본 기준도 실제 정면 통과 기준(0.60)과 같게 둔다.
+            # 기록에 남는 기본 기준도 실제 정면 통과 기준과 같게 둔다.
             self.auth_attempt = self.store.calibration.begin(self.source, ACCEPT_THRESHOLD, diagnostic,
                                                              self.adaptive_front)
             if self.spoof_settings is not None and (self.spoof_settings.enabled or diagnostic):
