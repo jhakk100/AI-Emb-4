@@ -448,6 +448,9 @@ cd 5-result
 .\.venv\Scripts\python.exe report.py --db team-test\faces.sqlite3 --hide-names --out report.md
 ```
 
+Windows에서는 `report.bat`을 더블클릭해도 됩니다. 표가 검은 창에 나오고 `logs\report.md`에도 저장됩니다
+(`logs` 폴더는 저장소에 올라가지 않습니다). 다른 DB를 보려면 `report.bat --db team-test\faces.sqlite3`처럼 실행합니다.
+
 | 항목 | 내용 | 필요한 자료 |
 |---|---|---|
 | 1. 등록 DB 규모·스펙 | 등록 인원, 1인당 방향별 장수, 얼굴 사진 크기, 임베딩 차원, grid·통합 모델 수 | 얼굴 DB |
