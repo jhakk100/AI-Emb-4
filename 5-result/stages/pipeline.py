@@ -18,6 +18,11 @@ from standby import CHECK_FPS, DETECT_SIZE, FaceWatcher, overlap_ratio
 from photo_capture import PhotoCapture
 from pose_defaults import DefaultPoseGuide, load_default_preset
 
+# 정면 유사도 기준. face_core.DEFAULT_THRESHOLD(0.45)는 방향 사진 비교용이라 그대로 둔다.
+ACCEPT_THRESHOLD = 0.60   # 이 값 이상이면 얼굴만으로 통과
+PASSWORD_MARGIN = 0.10    # 통과 기준보다 이만큼 낮은 구간(기본 0.50~0.60)은 비밀번호 2차 인증
+PASSWORD_REASON = 'password_required'
+
 
 @dataclass
 class FrameResult:
@@ -62,6 +67,10 @@ class FrameResult:
     auth_attempt_id: int | None = None
     front_threshold: float | None = None
     spoof_summary: dict | None = None
+    front_score: float | None = None          # 후보를 고른 정면 비교 점수 (match_score는 방향 비교 최솟값)
+    password_threshold: float | None = None   # 이 값 이상 front_threshold 미만이면 비밀번호 구간
+    password_required: bool = False
+    password_candidate: str | None = None     # 비밀번호가 맞아야 출입할 수 있는 후보. 인증된 이름이 아님
 
 
 class PoseHintDisplay:
@@ -142,6 +151,7 @@ class FacePipeline(PhotoCapture):
         self.watcher = FaceWatcher(self.gate_settings)
         self.challenge = None
         self.identity = self.reference_embedding = None
+        self.front_score = None
         self.terminal = False
         self.active_started = None
         self.pose_origin = None
@@ -175,11 +185,21 @@ class FacePipeline(PhotoCapture):
 
     @property
     def front_threshold(self):
-        return self.auth_attempt.threshold if self.auth_attempt else self.threshold
+        """얼굴만으로 통과하는 정면 기준. 교차점(EER) 자동 적용 중이면 그 값, 아니면 0.60 고정."""
+        attempt = self.auth_attempt
+        if attempt is not None and attempt.threshold_source == 'eer':
+            return attempt.threshold
+        return ACCEPT_THRESHOLD
+
+    @property
+    def password_threshold(self):
+        """비밀번호 구간의 아래쪽 기준. 정면 후보 선택은 이 값으로 한다."""
+        return max(0., round(self.front_threshold - PASSWORD_MARGIN, 6))
 
     def begin_auth_attempt(self, diagnostic=False):
         if self.purpose == 'authenticate' and self.auth_attempt is None:
-            self.auth_attempt = self.store.calibration.begin(self.source, self.threshold, diagnostic,
+            # 기록에 남는 기본 기준도 실제 정면 통과 기준(0.60)과 같게 둔다.
+            self.auth_attempt = self.store.calibration.begin(self.source, ACCEPT_THRESHOLD, diagnostic,
                                                              self.adaptive_front)
             if self.spoof_settings is not None and (self.spoof_settings.enabled or diagnostic):
                 profile = self.camera_profile or STANDBY_PROFILE
@@ -248,7 +268,8 @@ class FacePipeline(PhotoCapture):
                          if self.pose_guide is not None and self.mesh_pose_guide is None else None))
         if self.auth_attempt is not None:
             result.auth_attempt_id = self.auth_attempt.id
-            result.front_threshold = self.auth_attempt.threshold
+            result.front_threshold = self.front_threshold
+            result.password_threshold = self.password_threshold
         if self.challenge:
             result.direction = self.challenge.target
             result.arrow = ARROWS.get(result.direction, '')
@@ -348,6 +369,7 @@ class FacePipeline(PhotoCapture):
         candidates = []
         best_hint, best_hint_score = None, -math.inf
         best_front_score = -math.inf
+        floor = self.password_threshold  # 비밀번호 구간까지 방향·위조 검사를 진행
         self.front_check_status = '정면 얼굴이 등록된 Mesh·임베딩과 일치하지 않습니다.'
         for index, name in enumerate(sorted(self.manual_names)):
             grids = self.store.face_grids(name)
@@ -358,7 +380,7 @@ class FacePipeline(PhotoCapture):
             best_front_score = max(best_front_score, score)
             error, depth = mesh_errors(mesh, front['vertices'])
             self._trace('front_compare', candidate=index, score=score, shape_error=error, depth_error=depth)
-            if (score < self.front_threshold or error > self.settings.mesh_limit or depth > self.settings.depth_limit
+            if (score < floor or error > self.settings.mesh_limit or depth > self.settings.depth_limit
                     or not self.store.has_directional_profile(name) or not self.store.has_grid_profile(name)
                     or not self.store.has_fused_model(name) or not self.store.grid_basis_matches(name, None)):
                 continue
@@ -379,12 +401,12 @@ class FacePipeline(PhotoCapture):
                 if hint and score > best_hint_score:
                     best_hint, best_hint_score = hint, score
         if not candidates:
-            if best_front_score < self.front_threshold and math.isfinite(best_front_score):
+            if best_front_score < floor and math.isfinite(best_front_score):
                 self.front_check_status = '정면 유사도가 현재 기준보다 낮습니다.'
             self.hint_display.update(best_hint, now)
             return None
         self.hint_display.reset()
-        _, self.identity, self.mesh_pose_guide, pose = max(candidates, key=lambda candidate: candidate[0])
+        self.front_score, self.identity, self.mesh_pose_guide, pose = max(candidates, key=lambda candidate: candidate[0])
         self.mesh_pose_guide.set_neutral(pose)
         self.reference_embedding = face.embedding.copy()
         self.last_mesh_frame = now
@@ -465,8 +487,14 @@ class FacePipeline(PhotoCapture):
             self.terminal = True
             self.finish_auth_attempt('interrupted', '인증이 취소되었습니다')
             return self._result(profile, detections, '인증이 취소되었습니다')
+        front = self.front_score
+        if front is None:
+            return self._failure(profile, detections, '정면 유사도 기록이 없습니다')
+        needs_password = front < self.front_threshold  # 후보 선택에서 이미 비밀번호 기준 이상
+        result.front_score = front
         started = perf_counter()
-        save = {} if not blockers else {'save': False}
+        # 비밀번호 확인 전에는 본인으로 확정되지 않았으므로 관측 사진을 저장하지 않는다.
+        save = {} if not blockers and not needs_password else {'save': False}
         proofs = self.store.record_directional_pair(self.identity, self.challenge.samples,
                                                     self.source, self.threshold, self.settings, **save)
         baseline_ms = round((perf_counter()-started)*1000, 2)
@@ -479,6 +507,16 @@ class FacePipeline(PhotoCapture):
             result.status = '위조 방지 검사 · 인증 거절'
             result.match_score = min(proof[0] for proof in proofs)
             result.spoof_summary = self.finish_auth_attempt('rejected', result.status, baseline_outcome='accepted',
+                                                             baseline_ms=baseline_ms)
+            return result
+        if needs_password:
+            # 위조 방지까지 통과했지만 정면 유사도가 통과 기준보다 낮음: 이름을 확정하지 않고 비밀번호를 요구.
+            self.terminal = True
+            result.ready = result.authentication_attempted = result.liveness_passed = True
+            result.password_required, result.password_candidate = True, self.identity
+            result.match_score = min(proof[0] for proof in proofs)
+            result.status = f'정면 유사도 {front:.2f} · 비밀번호를 입력하세요'
+            result.spoof_summary = self.finish_auth_attempt('rejected', PASSWORD_REASON, self.identity,
                                                              baseline_ms=baseline_ms)
             return result
         result.ready = result.authentication_attempted = result.liveness_passed = True
@@ -586,7 +624,7 @@ class FacePipeline(PhotoCapture):
                         result = self._result(profile, detections, '등록된 사용자가 없습니다 · 사용자 등록 탭을 열어주세요')
                         result.faces, result.ready = [face], True
                         return result
-                    name, score = self.store.match(face.embedding, self.front_threshold, exclude=self.manual_names)
+                    name, score = self.store.match(face.embedding, self.password_threshold, exclude=self.manual_names)
                     if name is None:
                         return self._failure(profile, detections, '등록된 얼굴과 일치하지 않습니다', score)
                     basis = self.pose_guide.preset.basis if use_preset else None
@@ -594,6 +632,7 @@ class FacePipeline(PhotoCapture):
                             or not self.store.has_fused_model(name) or not self.store.grid_basis_matches(name, basis)):
                         return self._failure(profile, detections, '4방향 얼굴 grid를 위해 정면·위·좌·우 3장씩 재등록이 필요합니다', score)
                     self.identity, self.reference_embedding = name, face.embedding.copy()
+                    self.front_score = score
                 # Five-point PnP has person/camera-dependent pitch bias. Calibrate at the
                 # YuNet frontal gate; guide subsequent rotations relative to this pose.
                 baseline = raw_pose if use_preset else self.pose_estimator(detections[0], (frame.shape[1], frame.shape[0]))

@@ -2,6 +2,8 @@
 # 필수 모듈: 없음. OpenCV(cv2)는 결과 사진 저장용, gpiozero RGBLED·Buzzer·Button은 선택 사항.
 # from_stage4((이름 또는 None, 점수 또는 None), frame) -> AuthResult, handle(AuthResult) -> Action.
 # 성공: 초록 지속. 실패: 빨강 + 부저. 3회 실패: 빨강 깜빡임 + 버튼 대기. (대기 흰색·준비 노랑은 1단계)
+# 비밀번호 2차 인증: 입력을 받는 쪽(app.py·integrate.py)이 확인을 끝낸 뒤 (이름 또는 None, 정면 점수)로
+# from_stage4()를 부른다. 진행 기록은 log_password()로 같은 보안 로그에 남긴다.
 
 from dataclasses import dataclass
 from contextlib import ExitStack
@@ -105,6 +107,11 @@ def load_set5(path=PRESET_PATH):
                     or not low <= value <= high):
                 raise ValueError(f'{key}는 {low}~{high} 범위의 숫자여야 합니다.')
             result[key] = float(value)
+        # 비밀번호 입력 제한 시간(초). 예전 set5.json에는 없으므로 없으면 15초.
+        value = data.get('password_timeout', 15.0)
+        if type(value) not in (int, float) or not math.isfinite(value) or not 5 <= value <= 120:
+            raise ValueError('password_timeout은 5~120 범위의 숫자여야 합니다.')
+        result['password_timeout'] = float(value)
         for key in ('led_active_high', 'button_pull_up', 'enable_voice',
                     'snapshot_on_success', 'snapshot_on_fail'):
             if type(data[key]) is not bool:
@@ -130,6 +137,8 @@ except RuntimeError as exc:
     raise
 
 LOG_FIELDS = ['time', 'event', 'user_id', 'score', 'retry', 'auth_ms', 'snapshot', 'note']
+# 비밀번호 2차 인증 기록. score 칸에는 정면 유사도, user_id 칸에는 얼굴로 고른 후보 이름이 들어감.
+PASSWORD_EVENTS = ('PASSWORD_PROMPT', 'PASSWORD_OK', 'PASSWORD_FAIL', 'PASSWORD_TIMEOUT')
 SOUND_DIR = Path(__file__).with_name('sounds')  # <키>.wav가 있으면 espeak-ng 대신 재생
 MESSAGES = {
     'success': '인증되었습니다. 출입하세요.',
@@ -369,6 +378,13 @@ class ResultHandler:
         self.voice.say('locked')
         self._log('MANUAL_TIMEOUT', note='no button' if self.button is None else 'stay locked')
         return Action.LOCKED
+
+    def log_password(self, event, user_id, front_score, note=''):
+        # 비밀번호 창 표시·성공·실패·시간 초과를 보안 로그에 한 줄 기록. 문 열림 여부는 handle()이 결정.
+        if event not in PASSWORD_EVENTS:
+            raise RuntimeError(f'비밀번호 로그 이벤트는 {", ".join(PASSWORD_EVENTS)} 중 하나여야 합니다.')
+        self._log(event, AuthResult(AuthStatus.FAIL, user_id=user_id, score=float(front_score)),
+                  retry=self.fail_count, note=note)
 
     def _color(self, color):
         if self.led is not None:

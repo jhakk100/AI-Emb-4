@@ -95,7 +95,8 @@ class CalibrationTests(unittest.TestCase):
             self.attempt(.5, 'visitor')
         engine = Mock()
         engine.detect.return_value = np.array([detection()])
-        engine.analyze.return_value = [Face(BOX, embedding(.58), 100)]
+        # 교차점 0.65가 적용되면 비밀번호 구간은 0.55~0.65이므로, 그보다 낮은 점수로 거절을 확인한다.
+        engine.analyze.return_value = [Face(BOX, embedding(.54), 100)]
         pipeline = FacePipeline(engine, store=self.store, start_in_standby=False,
                                 watcher=FaceWatcher(GateSettings(hold_seconds=0)),
                                 pose_estimator=lambda *_: Pose(0., 0., 0., BOX))
@@ -109,7 +110,7 @@ class CalibrationTests(unittest.TestCase):
         row = self.calibration.recent_attempts()[0]
         self.assertEqual(row['id'], result.auth_attempt_id)
         self.assertEqual(row['outcome'], 'rejected')
-        self.assertAlmostEqual(row['score_candidates']['owner'], .58)
+        self.assertAlmostEqual(row['score_candidates']['owner'], .54)
         self.assertIsNone(row['verified_at'])
 
     def test_started_diagnostic_can_remain_unscored_until_explicitly_ended(self):

@@ -18,12 +18,15 @@
 #   python 5-result/integrate.py delete --name 홍길동            등록 삭제
 #   python 5-result/integrate.py run [--show] [--once] [--no-gpio] [--no-voice] [--camera 0]
 #   (노트북: run.bat = run --show --no-gpio --no-voice / Pi: run)
+# 비밀번호 2차 인증: 정면 유사도가 비밀번호 구간이면 콘솔에서 비밀번호를 한 줄로 입력받는다(제한 시간 있음).
+#   콘솔 입력은 글자가 화면에 보인다. 가려서 입력하려면 숫자패드 창이 있는 app.py를 쓴다.
 
 from pathlib import Path
 from contextlib import ExitStack
 import argparse
 import importlib.util
 import math
+import queue
 import re
 import sys
 import threading
@@ -42,6 +45,8 @@ def load_stage5():
 
 
 stage5 = load_stage5()
+
+from password_store import PasswordError, ensure_password, verify_password  # 5-result 폴더(이 파일과 같은 위치)
 
 
 class Stages:
@@ -205,6 +210,75 @@ def set_wait_led(led, power_mode, last):
     return power_mode
 
 
+class ConsoleInput:
+    """콘솔 한 줄 입력을 제한 시간 안에 받는다. 표준 입력은 스레드 하나가 계속 읽는다."""
+    def __init__(self):
+        self.lines = queue.Queue()
+        self.thread = None
+        self.closed = False
+
+    def _read(self):
+        for line in sys.stdin:
+            self.lines.put(line.rstrip('\r\n'))
+        self.lines.put(None)   # 입력이 끝남(EOF): 이후 질문은 모두 취소로 처리
+
+    def ask(self, prompt, seconds, pump=None):
+        """('entered', 글자) / ('cancel', '') / ('timeout', '') 중 하나."""
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._read, daemon=True)
+            self.thread.start()
+        while not self.closed:    # 질문 전에 친 글자는 버림
+            try:
+                self.closed = self.lines.get_nowait() is None
+            except queue.Empty:
+                break
+        if self.closed:
+            return 'cancel', ''
+        print(prompt, file=sys.stderr, flush=True)
+        deadline = time.monotonic() + seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 'timeout', ''
+            try:
+                line = self.lines.get(timeout=min(0.05, remaining))
+            except queue.Empty:
+                if pump is not None:
+                    pump()
+                continue
+            if line is None:
+                self.closed = True
+                return 'cancel', ''
+            return ('entered', line.strip()) if line.strip() else ('cancel', '')
+
+
+def confirm_password(handler, result, console, preview=None):
+    """비밀번호 구간(result.password_required)일 때 콘솔로 확인. 맞으면 후보 이름, 아니면 None과 로그 메모."""
+    candidate, front = result.password_candidate, result.front_score
+    if not candidate or front is None or not result.liveness_passed or result.authenticated_name is not None:
+        raise RuntimeError('비밀번호 단계에 필요한 인증 정보가 올바르지 않습니다.')
+    ensure_password()
+    seconds = handler.settings['password_timeout']
+    handler.log_password('PASSWORD_PROMPT', candidate, front, note=f'front {front:.3f}')
+    handler.voice.say_text('비밀번호를 입력하세요.')
+    if preview is not None:
+        preview.status(f'정면 유사도 {front:.2f} · 콘솔에 비밀번호를 입력하세요')
+    kind, text = console.ask(f'  정면 유사도 {front:.2f} · 비밀번호를 입력하고 엔터 ({seconds:.0f}초 안에, 빈 줄은 취소):',
+                             seconds, preview.pump if preview is not None else None)
+    passed, reason = False, {'cancel': 'cancel', 'timeout': 'timeout'}.get(kind, 'mismatch')
+    if kind == 'entered':
+        try:
+            passed = verify_password(text)
+        except PasswordError as exc:   # 파일을 읽을 수 없으면 열지 않음
+            reason = 'password file error'
+            print(f'안내: {exc}', file=sys.stderr)
+    event = 'PASSWORD_OK' if passed else 'PASSWORD_TIMEOUT' if kind == 'timeout' else 'PASSWORD_FAIL'
+    handler.log_password(event, candidate, front, note='' if passed else reason)
+    print('  비밀번호 확인' if passed else {'cancel': '  비밀번호 입력 취소', 'timeout': '  비밀번호 입력 시간 초과'}
+          .get(reason, '  비밀번호 불일치'), file=sys.stderr, flush=True)
+    return (candidate, f'password ok · front {front:.3f}') if passed else (None, f'password {reason}')
+
+
 def run_stage5(handler, auth, preview=None):
     # 5단계는 문 열림 3초·버튼 대기 10초 동안 멈춰 있으므로, 미리보기 창이 있으면
     # 별도 스레드에서 처리하고 그동안 창을 계속 갱신(Windows '응답 없음' 방지).
@@ -267,10 +341,12 @@ def cmd_run(args):
         camera = Camera(stages, args.camera, flip=not args.no_flip)
         pipeline = stages.new_pipeline(f'camera:{args.camera}')
         preview = Preview(stages.cv2) if args.show else None
+        console = ConsoleInput()
         led_mode = None
         last_prompt = None
-        print(f'인증 대기 (기준 유사도 {stages.threshold:.2f}): 화면 중앙에서 정면을 봐 주세요. 종료: Ctrl+C',
-              file=sys.stderr, flush=True)
+        accept, margin = stages.pipeline_module.ACCEPT_THRESHOLD, stages.pipeline_module.PASSWORD_MARGIN
+        print(f'인증 대기 (정면 {accept:.2f} 이상 통과 · {accept-margin:.2f}부터 비밀번호 · 방향 비교 {stages.threshold:.2f}): '
+              '화면 중앙에서 정면을 봐 주세요. 종료: Ctrl+C', file=sys.stderr, flush=True)
         while True:
             started = time.monotonic()
             profile = pipeline.profile
@@ -294,11 +370,16 @@ def cmd_run(args):
             if not attempted:
                 time.sleep(stages.capture_control.frame_delay(started, time.monotonic(), profile.fps))
                 continue
-            auth = stage5.from_stage4((result.authenticated_name, result.match_score),
-                                      frame=frame, auth_ms=auth_ms)
             if result.authenticated_name is not None and not result.liveness_passed:
                 raise RuntimeError('동작 검사 없는 인증 성공은 허용하지 않습니다.')
-            auth.message = result.status
+            if result.password_required:   # 얼굴은 후보까지만 확인됨: 비밀번호가 맞아야 이름을 넘김
+                name, note = confirm_password(handler, result, console, preview)
+                auth = stage5.from_stage4((name, result.front_score), frame=frame, auth_ms=auth_ms)
+                auth.message = note
+            else:
+                auth = stage5.from_stage4((result.authenticated_name, result.match_score),
+                                          frame=frame, auth_ms=auth_ms)
+                auth.message = result.status
             if preview is not None:
                 ok = auth.status == stage5.AuthStatus.SUCCESS
                 preview.show(frame, result, wait_ms=300, color=(0, 200, 0) if ok else (0, 0, 255),
@@ -391,7 +472,9 @@ def cmd_delete(args):
 
 def parser():
     result = argparse.ArgumentParser(description='1~5단계 통합 실행 (1~4: stages, 5: 5-result.py)')
-    result.add_argument('--threshold', type=float, help='인증 기준 유사도 0~1 (기본: face_core 0.45)')
+    result.add_argument('--threshold', type=float,
+                        help='방향 사진 비교 기준 유사도 0~1 (기본: face_core 0.45). 주면 정면 교차점 자동 적용을 끔. '
+                             '정면 통과 0.60·비밀번호 0.50 기준은 바뀌지 않음')
     commands = result.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run', help='통합 실행')
     run.add_argument('--once', action='store_true', help='한 사람 처리 후 종료')

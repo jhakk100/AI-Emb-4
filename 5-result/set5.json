@@ -12,6 +12,7 @@
   "max_retries": 3,
   "session_timeout": 30.0,
   "manual_timeout": 10.0,
+  "password_timeout": 15.0,
   "fail_beep_seconds": 0.4,
   "alarm_beeps": 3,
   "enable_voice": true,

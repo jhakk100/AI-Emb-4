@@ -43,6 +43,9 @@ from auth_review import AuthenticationReview, policy_text
 from anti_spoof import SpoofSettings
 from minifasnet import MiniFASNet
 from spoof_options import SpoofOptions
+from pipeline import ACCEPT_THRESHOLD, PASSWORD_MARGIN
+from password_dialog import PasswordDialog
+from password_store import PasswordError, ensure_password, verify_password
 
 POSE_HINT_TEXT = {
     'raise_chin': '턱을 살짝 들어주세요',
@@ -232,7 +235,8 @@ class CameraWorker(threading.Thread):
                                       embedding_errors=result.embedding_errors)
                     if result.authentication_attempted:
                         result.diagnostic_only = True
-                        outcome = 'success' if result.authenticated_name is not None else 'failure'
+                        outcome = ('success' if result.authenticated_name is not None else
+                                   'password' if result.password_required else 'failure')
                         finish_diagnostic(outcome, result.status)
                     elif diagnostics.error:
                         finish_diagnostic('error', '진단 로그 저장 오류')
@@ -290,6 +294,7 @@ class FaceApp:
         self.spoof_settings = SpoofSettings()
         self.spoof_dialog = None
         self.last_spoof_summary = None
+        self.password_prompt = None   # 비밀번호 2차 인증 창이 떠 있는 동안의 후보·정면 점수·사진
         self.session_id = 0
         self.closing = False
         self.last_frame_at = 0
@@ -466,7 +471,8 @@ class FaceApp:
         self.grid_button = ttk.Button(enroll_tab, text='등록한 grid / 통합 3D 모델 보기', command=self.show_face_grid)
         self.grid_button.pack(fill='x', pady=3)
 
-        ttk.Label(auth_tab, text="기본 유사도 기준 · 높을수록 엄격").pack(anchor="w", pady=(6, 0))
+        # 정면 통과·비밀번호 기준은 영상 아래에 표시. 이 슬라이더는 방향 사진 비교에만 적용.
+        ttk.Label(auth_tab, text="방향 사진 유사도 기준 · 높을수록 엄격").pack(anchor="w", pady=(6, 0))
         self.threshold_slider = ttk.Scale(auth_tab, from_=0.30, to=0.80, variable=self.threshold,
                                           command=self.apply_threshold)
         self.threshold_slider.pack(fill="x")
@@ -686,6 +692,9 @@ class FaceApp:
         self.worker.start()
 
     def stop_camera(self):
+        if self.password_prompt is not None:
+            self.status.set("비밀번호 입력을 마친 뒤 카메라를 중지하세요.")
+            return
         if self.worker is not None:
             if self.door.phase != "waiting":
                 self.status.set("진행 중인 결과 처리를 마친 후 카메라를 중지합니다.")
@@ -983,8 +992,11 @@ class FaceApp:
             self._draw_face_guide(preview, offset_x, offset_y, 'authentication_face_guide')
             if telemetry.pose_hint and not telemetry.authentication_attempted:
                 self._draw_pose_hint(telemetry.pose_hint, preview, offset_x, offset_y)
-        front_cut = telemetry.front_threshold if telemetry is not None and telemetry.front_threshold is not None else self.threshold.get()
-        self.canvas.create_text(10, 468, anchor="sw", text=f"{fps:.0f} FPS · 정면 기준 {front_cut:.3f}",
+        front_cut = telemetry.front_threshold if telemetry is not None and telemetry.front_threshold is not None else ACCEPT_THRESHOLD
+        password_cut = (telemetry.password_threshold if telemetry is not None and telemetry.password_threshold is not None
+                        else ACCEPT_THRESHOLD - PASSWORD_MARGIN)
+        self.canvas.create_text(10, 468, anchor="sw",
+                                text=f"{fps:.0f} FPS · 정면 통과 {front_cut:.3f} · 비밀번호 {password_cut:.3f}부터",
                                 fill="white", font=("맑은 고딕", 10))
         if saved_count is not None:
             self.saved_text.set(f"누적 Crop {saved_count:,}개")
@@ -992,6 +1004,8 @@ class FaceApp:
             if self.last_matched:
                 detail = "인증 성공 / 저장 완료" if telemetry and telemetry.saved_this_frame else "인증 성공"
                 self.indicators.set_stage(4, detail, "green")
+            elif telemetry is not None and telemetry.password_required:
+                self.indicators.set_stage(4, "얼굴 확인 · 비밀번호 필요", "yellow")
             elif telemetry is not None and telemetry.authentication_attempted:
                 self.indicators.set_stage(4, "인증 실패", "red")
         # 4단계 인증이 실제로 수행된 프레임(조건 통과 + 얼굴 1개)이면 결과를 5단계로 넘김(성공·실패 모두)
@@ -1000,13 +1014,16 @@ class FaceApp:
             self._show_spoof_summary(telemetry.spoof_summary)
         on_auth_tab = self.tabs.select() == str(self.auth_tab)
         if attempted and telemetry.diagnostic_only:
-            self.door_message.set('진단 인증 성공' if telemetry.authenticated_name else '진단 인증 실패')
+            self.door_message.set('진단 인증 성공' if telemetry.authenticated_name else
+                                  '진단 · 비밀번호 구간 (창 표시 없음)' if telemetry.password_required else '진단 인증 실패')
             self.status.set(telemetry.status)
         elif attempted and self.enrollment is None and self.worker is not None and not on_auth_tab:
             self.door_message.set("‘사용자 등록’·‘수집 기록’ 탭에서는 출입 처리(5단계)를 하지 않습니다.")
         elif attempted and self.enrollment is None and self.worker is not None and not self.store.people:
             self.door_message.set("등록된 사용자가 없습니다. ‘사용자 등록’ 탭에서 먼저 등록하세요.")
             self._set_purpose(self._purpose())
+        elif attempted and self.enrollment is None and self.worker is not None and telemetry.password_required:
+            self._ask_password(telemetry, frame)   # 5단계는 비밀번호 확인이 끝난 뒤 시작
         elif attempted and self.enrollment is None and self.worker is not None:
             name, score = telemetry.authenticated_name, telemetry.match_score
             if name is not None and not telemetry.liveness_passed:
@@ -1024,6 +1041,64 @@ class FaceApp:
                     self.indicators.phase.set("현재 단계: 인증 실패 → 5단계 결과 처리")
                 self.indicators.set_stage(5, "처리 중", "yellow")
                 self.register_button.configure(state="disabled")
+        self._update_led()
+
+    def _ask_password(self, telemetry, frame):
+        # 정면 유사도가 비밀번호 구간이고 방향·위조 검사는 모두 통과한 경우에만 여기로 온다.
+        candidate, front = telemetry.password_candidate, telemetry.front_score
+        if not candidate or front is None or not telemetry.liveness_passed or telemetry.authenticated_name is not None:
+            raise RuntimeError("비밀번호 단계에 필요한 인증 정보가 올바르지 않습니다.")
+        if self.password_prompt is not None or self.door.phase != "waiting" or self.door.completed:
+            return
+        ensure_password()   # 파일이 없으면 기본 비밀번호로 생성, 읽을 수 없으면 창을 띄우지 않고 오류 처리
+        self.worker.pause_event.set()
+        handler = self.door.handler
+        handler.log_password('PASSWORD_PROMPT', candidate, front, note=f'front {front:.3f}')
+        self.password_prompt = SimpleNamespace(candidate=candidate, front=front, frame=frame,
+                                               auth_ms=getattr(telemetry, "process_ms", None), dialog=None)
+        self.door_message.set("비밀번호 입력 대기")
+        self.status.set(telemetry.status)
+        self.indicators.phase.set("현재 단계: 얼굴 확인 → 비밀번호 2차 인증")
+        self.indicators.set_stage(5, "비밀번호 입력 대기", "yellow")
+        self.register_button.configure(state="disabled")
+        handler.voice.say_text("비밀번호를 입력하세요.")
+        self.password_prompt.dialog = PasswordDialog(self.root, telemetry.status,
+                                                     self.door.settings['password_timeout'], self._finish_password)
+
+    def _finish_password(self, kind, digits):
+        prompt, self.password_prompt = self.password_prompt, None
+        if prompt is None or self.closing:
+            return
+        handler = self.door.handler
+        passed, reason = False, {'cancel': 'cancel', 'timeout': 'timeout'}.get(kind, 'mismatch')
+        if kind == 'entered':
+            try:
+                passed = verify_password(digits)
+            except PasswordError as exc:   # 파일을 읽을 수 없으면 맞는지 알 수 없으므로 열지 않음
+                reason = 'password file error'
+                self.status.set(str(exc))
+        event = 'PASSWORD_OK' if passed else 'PASSWORD_TIMEOUT' if kind == 'timeout' else 'PASSWORD_FAIL'
+        handler.log_password(event, prompt.candidate, prompt.front, note='' if passed else reason)
+        started = self.door.start(time.monotonic(), prompt.candidate if passed else None, prompt.front,
+                                  frame=prompt.frame, auth_ms=prompt.auth_ms,
+                                  message=f'password ok · front {prompt.front:.3f}' if passed else f'password {reason}')
+        if not started:     # 5단계를 시작할 수 없는 상태면 문을 열지 않고 대기로 복귀
+            if self.worker and not self.worker.stop_event.is_set():
+                self._set_purpose(self._purpose())
+                self.worker.pause_event.clear()
+            return
+        if self.worker:
+            self.worker.pause_event.set()
+        if passed:
+            self.door_message.set("문이 열렸습니다.")
+            self.status.set("비밀번호 확인 · 문이 열렸습니다. 3초 후 문이 닫힙니다.")
+            self.indicators.phase.set("현재 단계: 비밀번호 확인 → 문 열림")
+        else:
+            self.door_message.set("인증 실패")
+            if reason != 'password file error':
+                self.status.set({'cancel': "비밀번호 입력 취소", 'timeout': "비밀번호 입력 시간 초과"}.get(reason, "비밀번호 불일치"))
+            self.indicators.phase.set("현재 단계: 비밀번호 실패 → 5단계 결과 처리")
+        self.indicators.set_stage(5, "처리 중", "yellow")
         self._update_led()
 
     def _draw_guidance(self, telemetry):
@@ -1181,6 +1256,8 @@ class FaceApp:
         elif self.door.phase == "processing":
             color, blink, text = self.door.led_state()
             self.indicators.set_led(color, text, blink=blink)
+        elif self.password_prompt is not None:
+            self.indicators.set_led("yellow", "비밀번호 입력 대기", blink=True)
         elif self.worker is None or self.worker.stop_event.is_set():
             self.indicators.set_led("off", "카메라 꺼짐")
         elif self.last_frame_at and time.monotonic() - self.last_frame_at > 2:
@@ -1250,7 +1327,8 @@ class FaceApp:
                         self.diagnostic_count = 0
                         self.diagnostic_caption.set('인증 10회 진단 시작')
                     else:
-                        label = {'success': '성공', 'failure': '실패', 'incomplete': '중단', 'error': '오류'}[outcome]
+                        label = {'success': '성공', 'failure': '실패', 'password': '비밀번호 구간',
+                                 'incomplete': '중단', 'error': '오류'}[outcome]
                         self.diagnostic_status.set(f'{self.diagnostic_count}/{ATTEMPT_LIMIT} 기록 · {label}\n{diagnostic.path.name}')
                         self.diagnostic_caption.set('일반 인증 재개' if self.diagnostic_count >= ATTEMPT_LIMIT
                                                     else '다음 진단 시도 시작')
@@ -1298,7 +1376,7 @@ class FaceApp:
                     if packet[-1].session_id == self.session_id:
                         self._handle_frame(*packet)
             if (self.enrollment is None and self.door.phase == "waiting" and self.last_frame_at
-                    and time.monotonic() - self.last_frame_at > 2):
+                    and self.password_prompt is None and time.monotonic() - self.last_frame_at > 2):
                 self.register_button.configure(state="disabled")
                 self.result.set("카메라 영상을 기다리고 있습니다…")
                 self._placeholder("카메라 영상을 기다리고 있습니다…")
@@ -1306,6 +1384,10 @@ class FaceApp:
 
     def close(self):
         self.closing = True
+        if self.password_prompt is not None:   # 입력 중 종료: 결과 처리 없이 창만 닫음(문은 열리지 않음)
+            prompt, self.password_prompt = self.password_prompt, None
+            if prompt.dialog is not None:
+                prompt.dialog.close()
         self.root.withdraw()
         self.door.cancel()
         if self.worker:

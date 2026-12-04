@@ -72,7 +72,8 @@ class AuthenticationReview:
             verified = row['verified_name'] or ('미등록 타인' if row['verified_kind'] == 'visitor' else '확인 대기')
             when = datetime.fromisoformat(row['started_at']).astimezone().strftime('%m-%d %H:%M:%S')
             threshold = f"{row['threshold']:.3f} · {'교차점' if row['threshold_source'] == 'eer' else '기본'}"
-            outcome = OUTCOMES[row['outcome']] + (' · 진단' if row['diagnostic'] else '')
+            outcome = ('비밀번호' if row['reason'] == 'password_required' else OUTCOMES[row['outcome']]) \
+                + (' · 진단' if row['diagnostic'] else '')
             self.table.insert('', 'end', iid=key, values=(key, when, outcome, best, threshold, verified))
         policy = self.calibration.status()
         self.policy.set(policy_text(policy))
